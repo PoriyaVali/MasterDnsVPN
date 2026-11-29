@@ -1,6 +1,7 @@
 package udpserver
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -12,13 +13,13 @@ func TestTokenBucketPacesBeyondTheBurst(t *testing.T) {
 	b := newTokenBucket(rate)
 
 	start := time.Now()
-	b.wait(rate) // the burst - should not block
+	b.wait(context.Background(), rate) // the burst should not block
 	if burst := time.Since(start); burst > 50*time.Millisecond {
 		t.Errorf("the initial burst blocked for %v; an idle user should not be punished for arriving", burst)
 	}
 
 	start = time.Now()
-	b.wait(rate / 2) // half a second of debt
+	b.wait(context.Background(), rate/2) // half a second of debt
 	got := time.Since(start)
 	if got < 300*time.Millisecond {
 		t.Errorf("charging half a second of data slept %v, want at least ~300ms - the limit is not being applied", got)
@@ -38,7 +39,7 @@ func TestNoLimitMeansNoBucketAndNoDelay(t *testing.T) {
 	}
 	var nilBucket *tokenBucket
 	start := time.Now()
-	nilBucket.wait(1 << 20) // must be safe on a nil receiver
+	nilBucket.wait(context.Background(), 1<<20) // safe on a nil receiver
 	if d := time.Since(start); d > 20*time.Millisecond {
 		t.Errorf("an unlimited user waited %v", d)
 	}

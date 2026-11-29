@@ -10,6 +10,7 @@
 package udpserver
 
 import (
+	"context"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,12 @@ type UserBytes struct {
 	Download int64
 }
 
+// UserRateLimiter paces bytes across a user's connections. A closed stream
+// cancels ctx so the limiter can stop waiting for it.
+type UserRateLimiter interface {
+	WaitContext(ctx context.Context, bytes int64) error
+}
+
 type userAccount struct {
 	uuid string
 	// key is the subscriber secret session v2 is keyed from. Derived from the
@@ -48,14 +55,15 @@ type userAccount struct {
 	// property of the subscriber, and one subscriber may hold several sessions
 	// at once - pacing each session separately would multiply their allowance by
 	// however many they opened.
-	limitMu sync.Mutex
-	bucket  *tokenBucket
-	addrs   onlineAddrs
+	limitMu     sync.Mutex
+	bucket      *tokenBucket
+	rateLimiter UserRateLimiter
+	addrs       onlineAddrs
 }
 
 // setSpeedLimit changes the account's pacing. bytesPerSecond <= 0 removes it.
 func (a *userAccount) setSpeedLimit(bytesPerSecond int64) {
-	if a == nil {
+	if a == nil || a.rateLimiter != nil {
 		return
 	}
 	a.limitMu.Lock()
@@ -87,7 +95,8 @@ func (a *userAccount) limiter() *tokenBucket {
 
 // userRegistry maps handshake tokens to accounts. Safe for concurrent use.
 type userRegistry struct {
-	secret []byte
+	secret         []byte
+	rateLimiterFor func(string) UserRateLimiter
 	// mask lets the packet path find a sealed (v2) frame's session before it
 	// knows which session key to open it with.
 	mask   sessioncrypto.MaskKey
@@ -116,10 +125,14 @@ func (r *userRegistry) add(uuid string) UserToken {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.byTok[tok]; !ok {
-		r.byTok[tok] = &userAccount{
+		account := &userAccount{
 			uuid: uuid,
 			key:  sessioncrypto.DeriveUserKey(r.secret, uuid),
 		}
+		if r.rateLimiterFor != nil {
+			account.rateLimiter = r.rateLimiterFor(uuid)
+		}
+		r.byTok[tok] = account
 		r.byUUID[uuid] = tok
 	}
 	return tok
@@ -256,8 +269,10 @@ func (r *userRegistry) sample(reset bool) []UserBytes {
 // overhead is deliberately excluded so metering matches the other cores.
 type countingConn struct {
 	net.Conn
-	user *userAccount
-	ioMu sync.RWMutex
+	user   *userAccount
+	ioMu   sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // wrapUserCounting returns conn unchanged for standalone streams (user == nil),
@@ -267,7 +282,8 @@ func wrapUserCounting(conn net.Conn, user *userAccount) net.Conn {
 	if user == nil || conn == nil {
 		return conn
 	}
-	return &countingConn{Conn: conn, user: user}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &countingConn{Conn: conn, user: user, ctx: ctx, cancel: cancel}
 }
 
 // Both directions are charged to the same bucket, so a subscriber's limit is
@@ -281,7 +297,9 @@ func (c *countingConn) Read(p []byte) (int, error) {
 	}
 	c.ioMu.RUnlock()
 	if n > 0 {
-		c.user.limiter().wait(n)
+		if waitErr := c.wait(n); err == nil {
+			err = waitErr
+		}
 	}
 	return n, err
 }
@@ -294,12 +312,28 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	}
 	c.ioMu.RUnlock()
 	if n > 0 {
-		c.user.limiter().wait(n)
+		if waitErr := c.wait(n); err == nil {
+			err = waitErr
+		}
 	}
 	return n, err
 }
 
+func (c *countingConn) wait(n int) error {
+	var err error
+	if limiter := c.user.rateLimiter; limiter != nil {
+		err = limiter.WaitContext(c.ctx, int64(n))
+	} else {
+		err = c.user.limiter().wait(c.ctx, n)
+	}
+	if c.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	return err
+}
+
 func (c *countingConn) Close() error {
+	c.cancel()
 	err := c.Conn.Close()
 	// Closing the socket unblocks pending I/O. Wait for that I/O to record
 	// any partial transfer before the caller takes the account's counters.

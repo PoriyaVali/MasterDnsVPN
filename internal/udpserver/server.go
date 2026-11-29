@@ -121,6 +121,10 @@ type postSessionValidation struct {
 }
 
 func New(cfg config.ServerConfig, log *logger.Logger, codec *security.Codec) *Server {
+	return NewWithUserRateLimiter(cfg, log, codec, nil)
+}
+
+func NewWithUserRateLimiter(cfg config.ServerConfig, log *logger.Logger, codec *security.Codec, rateLimiterFor func(string) UserRateLimiter) *Server {
 	invalidCookieWindow := cfg.InvalidCookieWindow()
 	if invalidCookieWindow <= 0 {
 		invalidCookieWindow = 2 * time.Second
@@ -201,6 +205,7 @@ func New(cfg config.ServerConfig, log *logger.Logger, codec *security.Codec) *Se
 			},
 		},
 	}
+	server.users.rateLimiterFor = rateLimiterFor
 	// Set here, before any session exists, rather than on every SESSION_INIT:
 	// retransmitted inits for one session reach several workers at once, and
 	// each used to write the record's callback while another could read it.

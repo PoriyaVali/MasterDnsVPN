@@ -22,6 +22,9 @@ import (
 // UserBytes is a per-user traffic sample (bytes since the last reset).
 type UserBytes = udp.UserBytes
 
+// UserRateLimiter lets an embedder pace a user's traffic with its own policy.
+type UserRateLimiter = udp.UserRateLimiter
+
 // Options is the minimal per-node configuration an embedder supplies. Every
 // other tunnel parameter falls back to the library defaults.
 type Options struct {
@@ -35,6 +38,11 @@ type Options struct {
 	UseExternalSOCKS5 bool     // route egress through an upstream SOCKS5
 	ForwardIP         string   // upstream SOCKS5 host (when UseExternalSOCKS5)
 	ForwardPort       int      // upstream SOCKS5 port
+
+	// UserRateLimiter is called when a user is registered. A non-nil result
+	// supplies the shared upload and download limit for that account. Returning
+	// nil keeps the server's SetUserSpeedLimit pacing for that user.
+	UserRateLimiter func(uuid string) UserRateLimiter
 
 	// RequireSessionV2 refuses v1 sessions from registered users. Leave it off
 	// until every client in the field speaks v2 (see package sessioncrypto);
@@ -100,7 +108,7 @@ func New(opts Options) (*Server, error) {
 	}
 
 	log := logger.New("mdns", cfg.LogLevel)
-	return &Server{inner: udp.New(cfg, log, codec), log: log}, nil
+	return &Server{inner: udp.NewWithUserRateLimiter(cfg, log, codec, opts.UserRateLimiter), log: log}, nil
 }
 
 // Start binds the listener and then runs the node in the background.
@@ -158,8 +166,8 @@ func (s *Server) UserCount() int { return s.inner.UserCount() }
 func (s *Server) Traffic(reset bool) []UserBytes { return s.inner.Traffic(reset) }
 
 // SetUserSpeedLimit paces a user to bytesPerSecond across both directions;
-// zero or negative removes the limit. Unknown users are ignored, so a caller can
-// push a whole panel list without checking membership first.
+// zero or negative removes the limit. Users with a rate limiter supplied by the
+// embedder use that limiter. Unknown users are ignored.
 func (s *Server) SetUserSpeedLimit(uuid string, bytesPerSecond int64) {
 	s.inner.SetUserSpeedLimit(uuid, bytesPerSecond)
 }

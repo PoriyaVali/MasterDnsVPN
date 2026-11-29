@@ -1,6 +1,7 @@
 package udpserver
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -44,15 +45,15 @@ func newTokenBucket(bytesPerSecond int64) *tokenBucket {
 	}
 }
 
-// wait charges n bytes, blocking only for as long as the debt requires.
-func (b *tokenBucket) wait(n int) {
+// wait charges bytes already transferred and paces the next I/O.
+func (b *tokenBucket) wait(ctx context.Context, n int) error {
 	if b == nil || n <= 0 {
-		return
+		return nil
 	}
 	b.mu.Lock()
 	if b.rate <= 0 {
 		b.mu.Unlock()
-		return
+		return nil
 	}
 	now := time.Now()
 	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
@@ -70,8 +71,16 @@ func (b *tokenBucket) wait(n int) {
 	b.mu.Unlock()
 
 	// Slept outside the lock so one throttled user cannot stall the others.
-	if sleep > 0 {
-		time.Sleep(sleep)
+	if sleep <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(sleep)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
