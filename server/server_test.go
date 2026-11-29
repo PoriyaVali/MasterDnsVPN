@@ -1,9 +1,42 @@
 package server
 
 import (
+	"net"
 	"strings"
 	"testing"
 )
+
+func TestStartReportsOccupiedPortAndCanRetry(t *testing.T) {
+	blocker, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	s, err := New(Options{
+		Domains:  []string{"tun.example.com"},
+		UDPHost:  "127.0.0.1",
+		UDPPort:  blocker.LocalAddr().(*net.UDPAddr).Port,
+		LogLevel: "error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Start(); err == nil {
+		t.Fatal("Start succeeded while the configured UDP port was occupied")
+	}
+	if err := blocker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.Start(); err != nil {
+			t.Fatalf("Start after the port was released: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestBridge_BuildAndManageUsers(t *testing.T) {
 	s, err := New(Options{

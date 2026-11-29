@@ -757,6 +757,19 @@ func (s *sessionStore) CloseUserSessions(user *userAccount, now time.Time, close
 	return closed
 }
 
+func (s *sessionStore) closeAll(now time.Time) []closedSessionCleanup {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	closed := make([]closedSessionCleanup, 0, s.activeCount)
+	for id, record := range s.byID {
+		if record != nil {
+			closed = append(closed, s.evictLocked(uint8(id), now))
+		}
+	}
+	return closed
+}
+
 func (s *sessionStore) SweepTerminalStreams(now time.Time, retention time.Duration) {
 	s.mu.RLock()
 	records := make([]*sessionRecord, 0, len(s.byID))

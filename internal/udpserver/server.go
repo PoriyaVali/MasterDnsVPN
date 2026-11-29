@@ -358,13 +358,27 @@ func splitDeferredSessionPools(totalWorkers int, totalQueue int) (dnsWorkers int
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	conns, err := s.openUDPListeners()
+	serve, err := s.Listen()
 	if err != nil {
 		return err
 	}
+	return serve(ctx)
+}
+
+// Listen binds the UDP sockets before returning. The returned function runs
+// the server once and owns the sockets.
+func (s *Server) Listen() (func(context.Context) error, error) {
+	conns, err := s.openUDPListeners()
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error { return s.serve(ctx, conns) }, nil
+}
+
+func (s *Server) serve(ctx context.Context, conns []*net.UDPConn) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	defer func() {
 		for _, conn := range conns {
 			_ = conn.Close()
@@ -389,8 +403,8 @@ func (s *Server) Run(ctx context.Context) error {
 		s.sessionCleanupLoop(runCtx)
 	}()
 
-	s.deferredDNSSession.Start(runCtx)
-	s.deferredConnectSession.Start(runCtx)
+	waitDNS := s.deferredDNSSession.Start(runCtx)
+	waitConnect := s.deferredConnectSession.Start(runCtx)
 	s.startDNSWorkers(runCtx, conns[0], reqCh, &workerWG)
 
 	go func() {
@@ -418,6 +432,11 @@ func (s *Server) Run(ctx context.Context) error {
 	workerWG.Wait()
 	cancel()
 	<-cleanupDone
+	for _, closed := range s.sessions.closeAll(time.Now()) {
+		s.cleanupClosedSession(closed.ID, closed.record)
+	}
+	waitDNS()
+	waitConnect()
 
 	if ctx.Err() != nil {
 		return ctx.Err()

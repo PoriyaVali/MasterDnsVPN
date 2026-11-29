@@ -108,13 +108,32 @@ func newDeferredSessionProcessor(workerCount int, queueLimit int, log *logger.Lo
 	}
 }
 
-func (p *deferredSessionProcessor) Start(ctx context.Context) {
+// Start returns a function that joins the workers after cancellation and
+// discards queued work so a later server start begins with empty queues.
+func (p *deferredSessionProcessor) Start(ctx context.Context) func() {
 	if p == nil {
-		return
+		return func() {}
 	}
 
+	var workers sync.WaitGroup
 	for idx := range p.workers {
-		go p.runDeferredWorker(ctx, idx)
+		workers.Go(func() { p.runDeferredWorker(ctx, idx) })
+	}
+	return func() {
+		workers.Wait()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for i := range p.workers {
+			w := &p.workers[i]
+			for len(w.jobs) > 0 {
+				<-w.jobs
+			}
+			w.pending.Store(0)
+		}
+		clear(p.laneWorker)
+		clear(p.cancelled)
+		clear(p.running)
+		clear(p.sessionPending)
 	}
 }
 

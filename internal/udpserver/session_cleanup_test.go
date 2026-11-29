@@ -10,6 +10,7 @@ package udpserver
 import (
 	"context"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -63,6 +64,41 @@ func newTestServerForDeferredCleanup() *Server {
 		socks5Fragments:        fragmentStore.New[socks5FragmentKey](8),
 		deferredDNSSession:     newDeferredSessionProcessor(1, 8, nil),
 		deferredConnectSession: newDeferredSessionProcessor(1, 8, nil),
+	}
+}
+
+func TestServeClosesActiveUpstreamWhenStopped(t *testing.T) {
+	h := newV2Harness(t, func(cfg *config.ServerConfig) { cfg.TCPEnabled = false })
+	record := newTestSessionRecord(7)
+	h.s.sessions.byID[record.ID] = record
+	h.s.sessions.activeCount = 1
+	upstream, peer := net.Pipe()
+	defer upstream.Close()
+	defer peer.Close()
+	stream := record.getOrCreateStream(1, arq.Config{WindowSize: 32, RTO: 1, MaxRTO: 5}, nil, nil)
+	stream.UpstreamConn = upstream
+
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.s.serve(ctx, []*net.UDPConn{conn}) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop")
+	}
+	if _, ok := h.s.sessions.Get(record.ID); ok {
+		t.Fatal("session survived server stop")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("upstream read after shutdown = %v, want EOF", err)
 	}
 }
 

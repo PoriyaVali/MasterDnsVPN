@@ -103,19 +103,26 @@ func New(opts Options) (*Server, error) {
 	return &Server{inner: udp.New(cfg, log, codec), log: log}, nil
 }
 
-// Start runs the node in the background. Returns immediately.
+// Start binds the listener and then runs the node in the background.
 func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cancel != nil {
 		return errors.New("mdns server already started")
 	}
+	serve, err := s.inner.Listen()
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	s.cancel = cancel
-	s.done = make(chan struct{})
+	s.done = done
 	go func() {
-		defer close(s.done)
-		_ = s.inner.Run(ctx)
+		defer close(done)
+		if err := serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			s.log.Errorf("mdns server stopped: %v", err)
+		}
 	}()
 	return nil
 }
@@ -123,15 +130,12 @@ func (s *Server) Start() error {
 // Close stops the node and waits for it to finish.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	cancel := s.cancel
-	done := s.done
-	s.cancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		<-done
+	defer s.mu.Unlock()
+	if s.cancel != nil {
+		s.cancel()
+		<-s.done
+		s.cancel = nil
+		s.done = nil
 	}
 	return nil
 }
