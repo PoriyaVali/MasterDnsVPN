@@ -38,9 +38,10 @@ type userAccount struct {
 	uuid string
 	// key is the subscriber secret session v2 is keyed from. Derived from the
 	// UUID, which other subscribers do not have - unlike the node key.
-	key  sessioncrypto.UserKey
-	up   atomic.Int64
-	down atomic.Int64
+	key     sessioncrypto.UserKey
+	up      atomic.Int64
+	down    atomic.Int64
+	revoked atomic.Bool
 
 	// Speed limit and the addresses this user is currently reachable from.
 	// Both are per-account rather than per-session on purpose: a limit is a
@@ -52,13 +53,15 @@ type userAccount struct {
 	addrs   onlineAddrs
 }
 
-// setSpeedLimit replaces the account's pacing. bytesPerSecond <= 0 removes it.
+// setSpeedLimit changes the account's pacing. bytesPerSecond <= 0 removes it.
 func (a *userAccount) setSpeedLimit(bytesPerSecond int64) {
 	if a == nil {
 		return
 	}
 	a.limitMu.Lock()
-	a.bucket = newTokenBucket(bytesPerSecond)
+	if a.bucket == nil || a.bucket.rate != float64(bytesPerSecond) {
+		a.bucket = newTokenBucket(bytesPerSecond)
+	}
 	a.limitMu.Unlock()
 }
 
@@ -134,6 +137,7 @@ func (r *userRegistry) del(uuid string) *userAccount {
 		return nil
 	}
 	account := r.byTok[tok]
+	account.revoked.Store(true)
 	delete(r.byTok, tok)
 	delete(r.byUUID, uuid)
 	return account
@@ -253,6 +257,7 @@ func (r *userRegistry) sample(reset bool) []UserBytes {
 type countingConn struct {
 	net.Conn
 	user *userAccount
+	ioMu sync.RWMutex
 }
 
 // wrapUserCounting returns conn unchanged for standalone streams (user == nil),
@@ -269,21 +274,38 @@ func wrapUserCounting(conn net.Conn, user *userAccount) net.Conn {
 // their total throughput rather than that much in each direction. Charged after
 // the transfer, like the counters, so the byte count is the real one.
 func (c *countingConn) Read(p []byte) (int, error) {
+	c.ioMu.RLock()
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.user.down.Add(int64(n))
+	}
+	c.ioMu.RUnlock()
+	if n > 0 {
 		c.user.limiter().wait(n)
 	}
 	return n, err
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
+	c.ioMu.RLock()
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.user.up.Add(int64(n))
+	}
+	c.ioMu.RUnlock()
+	if n > 0 {
 		c.user.limiter().wait(n)
 	}
 	return n, err
+}
+
+func (c *countingConn) Close() error {
+	err := c.Conn.Close()
+	// Closing the socket unblocks pending I/O. Wait for that I/O to record
+	// any partial transfer before the caller takes the account's counters.
+	c.ioMu.Lock()
+	c.ioMu.Unlock()
+	return err
 }
 
 // ---- Server public API (embeddable library surface) ----
@@ -304,12 +326,25 @@ func (s *Server) AddUser(uuid string) {
 // and they keep the service they are no longer paying for, indefinitely, because
 // an active session refreshes its own idle timer.
 func (s *Server) DelUser(uuid string) {
+	s.removeUser(uuid)
+}
+
+// DelUserAndTakeTraffic revokes a user and returns their unreported counters.
+func (s *Server) DelUserAndTakeTraffic(uuid string) UserBytes {
+	account := s.removeUser(uuid)
+	if account == nil {
+		return UserBytes{}
+	}
+	return UserBytes{UUID: account.uuid, Upload: account.up.Swap(0), Download: account.down.Swap(0)}
+}
+
+func (s *Server) removeUser(uuid string) *userAccount {
 	if s == nil || s.users == nil {
-		return
+		return nil
 	}
 	account := s.users.del(uuid)
 	if account == nil || s.sessions == nil {
-		return
+		return account
 	}
 
 	// CloseUserSessions returns with the store lock released, so the per-session
@@ -326,6 +361,7 @@ func (s *Server) DelUser(uuid string) {
 			len(closed),
 		)
 	}
+	return account
 }
 
 // UserCount reports how many users are currently registered.

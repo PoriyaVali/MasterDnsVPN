@@ -23,10 +23,10 @@ import (
 // handlePacket answers packet from the client at clientIP (text, as the tests
 // and the TCP path once gave it).
 func (s *Server) handlePacket(packet []byte, clientIP string) []byte {
-	return s.handlePacketFrom(packet, clientAddr{text: clientIP})
+	return s.handlePacketFrom(nil, packet, clientAddr{text: clientIP})
 }
 
-func (s *Server) handlePacketFrom(packet []byte, from clientAddr) []byte {
+func (s *Server) handlePacketFrom(responseBuf, packet []byte, from clientAddr) []byte {
 	parsed, err := DnsParser.ParseDNSRequestLite(packet)
 	if err != nil {
 		if errors.Is(err, DnsParser.ErrNotDNSRequest) || errors.Is(err, DnsParser.ErrPacketTooShort) {
@@ -43,7 +43,7 @@ func (s *Server) handlePacketFrom(packet []byte, from clientAddr) []byte {
 	decision := s.domainMatcher.Match(parsed)
 	switch decision.Action {
 	case domainMatcher.ActionProcess:
-		response := s.handleTunnelCandidate(packet, parsed, decision, from)
+		response := s.handleTunnelCandidate(responseBuf, packet, parsed, decision, from)
 		if response != nil {
 			return response
 		}
@@ -78,7 +78,7 @@ func (s *Server) nameErrorBelowTunnelDomain(decision domainMatcher.Decision) boo
 		decision.Labels != ""
 }
 
-func (s *Server) handleTunnelCandidate(packet []byte, parsed DnsParser.LitePacket, decision domainMatcher.Decision, from clientAddr) []byte {
+func (s *Server) handleTunnelCandidate(responseBuf, packet []byte, parsed DnsParser.LitePacket, decision domainMatcher.Decision, from clientAddr) []byte {
 	vpnPacket, sealed, orphan, err := s.parseTunnelLabels(decision.Labels)
 	if err != nil {
 		if orphan >= 0 {
@@ -110,7 +110,7 @@ func (s *Server) handleTunnelCandidate(packet []byte, parsed DnsParser.LitePacke
 		}
 
 		now := time.Now()
-		response := s.serveQueuedOrPong(packet, decision.RequestName, validation.record, now)
+		response := s.serveQueuedOrPong(responseBuf, packet, decision.RequestName, validation.record, now)
 
 		// Every authenticated data packet re-notes the address, not just the
 		// handshake. Recording it only at SESSION_INIT left the sighting to age

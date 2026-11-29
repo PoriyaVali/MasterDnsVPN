@@ -218,6 +218,9 @@ func (s *Server) readLoop(ctx context.Context, conn *net.UDPConn, reqCh chan<- *
 }
 
 func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan *request, workerID int) {
+	// UDP writes finish using the response before the worker handles the next
+	// request. Larger replies can allocate as usual.
+	var udpResponse [1536]byte
 	// Run closes the queue once the readers have stopped, which ends this
 	// loop. A plain receive, and a check of ctx that takes no lock, cost less
 	// per packet than a select on both: every worker locked ctx's channel
@@ -235,7 +238,12 @@ func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan 
 		// everything below used to receive the bytes alone, which is why an
 		// mdns node could not report a single online device. Its text is
 		// made only for a packet that needs it.
-		response := s.safeHandlePacket(req.buf[:req.size], clientAddr{addr: req.addr.Addr()})
+		var responseBuf []byte
+		if req.reply == nil {
+			// A TCP writer queues the response and needs its own copy.
+			responseBuf = udpResponse[:0]
+		}
+		response := s.safeHandlePacket(responseBuf, req.buf[:req.size], clientAddr{addr: req.addr.Addr()})
 		if req.reply != nil {
 			req.reply(response)
 		} else if len(response) != 0 {
@@ -257,7 +265,7 @@ func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan 
 	}
 }
 
-func (s *Server) safeHandlePacket(packet []byte, from clientAddr) (response []byte) {
+func (s *Server) safeHandlePacket(responseBuf, packet []byte, from clientAddr) (response []byte) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if s.log != nil {
@@ -270,7 +278,7 @@ func (s *Server) safeHandlePacket(packet []byte, from clientAddr) (response []by
 		}
 	}()
 
-	return s.handlePacketFrom(packet, from)
+	return s.handlePacketFrom(responseBuf, packet, from)
 }
 
 func (s *Server) onDrop(addr netip.AddrPort, queueLen int, queueCap int) {

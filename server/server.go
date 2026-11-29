@@ -139,8 +139,13 @@ func (s *Server) Close() error {
 // AddUser registers a user by V2board UUID (idempotent).
 func (s *Server) AddUser(uuid string) { s.inner.AddUser(uuid) }
 
-// DelUser removes a user; its future sessions are rejected.
+// DelUser removes a user and closes their current sessions.
 func (s *Server) DelUser(uuid string) { s.inner.DelUser(uuid) }
+
+// DelUserAndTakeTraffic removes a user and returns their unreported bytes.
+func (s *Server) DelUserAndTakeTraffic(uuid string) UserBytes {
+	return s.inner.DelUserAndTakeTraffic(uuid)
+}
 
 // UserCount is the number of registered users.
 func (s *Server) UserCount() int { return s.inner.UserCount() }

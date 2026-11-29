@@ -276,7 +276,7 @@ func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet Vpn
 	}
 
 	*scratch = rawFrame[:0]
-	return buildTXTResponse(questionPacket, answerName, rawFrame, baseEncode)
+	return buildTXTResponse(nil, questionPacket, answerName, rawFrame, baseEncode)
 }
 
 // responseScratch holds a frame (and its base64 text) while a response is
@@ -304,7 +304,7 @@ func putResponseScratch(b *[]byte) {
 // strings; against one record per 255 bytes it saves 12 bytes of record
 // header and a chunk byte for every extra string, and a resolver cannot
 // reorder or drop part of it.
-func buildTXTResponse(questionPacket []byte, answerName string, data []byte, baseEncode bool) ([]byte, error) {
+func buildTXTResponse(dst, questionPacket []byte, answerName string, data []byte, baseEncode bool) ([]byte, error) {
 	if baseEncode {
 		scratch := getResponseScratch()
 		defer putResponseScratch(scratch)
@@ -337,11 +337,16 @@ func buildTXTResponse(questionPacket []byte, answerName string, data []byte, bas
 		return nil, err
 	}
 
-	response := make([]byte, dnsHeaderSize+len(questionBytes)+len(nameBytes)+10+rdataLen+optLen)
+	size := dnsHeaderSize + len(questionBytes) + len(nameBytes) + 10 + rdataLen + optLen
+	if cap(dst) < size {
+		dst = make([]byte, size)
+	}
+	response := dst[:size]
 	binary.BigEndian.PutUint16(response[0:2], header.ID)
 	binary.BigEndian.PutUint16(response[2:4], buildAuthoritativeResponseFlags(header.Flags, Enums.DNSR_CODE_NO_ERROR))
 	binary.BigEndian.PutUint16(response[4:6], questionCount)
 	binary.BigEndian.PutUint16(response[6:8], 1)
+	binary.BigEndian.PutUint16(response[8:10], 0)
 	binary.BigEndian.PutUint16(response[10:12], uint16(getARCount(optLen)))
 
 	offset := dnsHeaderSize
@@ -569,7 +574,13 @@ func ExtractVPNResponseWith(packet []byte, baseEncoded bool, open func([]byte) (
 // shape v1 answers now have. The sealed bytes are opaque; nothing in them is
 // read here.
 func BuildSealedVPNResponsePacket(questionPacket []byte, answerName string, sealed []byte, baseEncode bool) ([]byte, error) {
-	return buildTXTResponse(questionPacket, answerName, sealed, baseEncode)
+	return BuildSealedVPNResponsePacketInto(nil, questionPacket, answerName, sealed, baseEncode)
+}
+
+// BuildSealedVPNResponsePacketInto reuses dst's capacity for the answer when
+// possible. dst must not overlap questionPacket or sealed.
+func BuildSealedVPNResponsePacketInto(dst, questionPacket []byte, answerName string, sealed []byte, baseEncode bool) ([]byte, error) {
+	return buildTXTResponse(dst, questionPacket, answerName, sealed, baseEncode)
 }
 
 // assembleSealedBlob reads a sealed answer back: always one record, its

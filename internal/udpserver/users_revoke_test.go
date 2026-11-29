@@ -3,7 +3,47 @@ package udpserver
 import (
 	"testing"
 	"time"
+
+	"masterdnsvpn-go/internal/config"
 )
+
+func TestDelUserAndTakeTrafficReturnsFinalCountersOnce(t *testing.T) {
+	h := newV2Harness(t, nil)
+	h.s.AddUser("alice")
+	h.openV2Session("alice", 9)
+	a := h.s.users.byUUIDAccount("alice")
+	a.up.Add(56)
+	a.down.Add(78)
+	want := UserBytes{UUID: "alice", Upload: 56, Download: 78}
+	if got := h.s.DelUserAndTakeTraffic("alice"); got != want {
+		t.Fatalf("final traffic = %+v, want %+v", got, want)
+	}
+	if got := h.s.DelUserAndTakeTraffic("alice"); got != (UserBytes{}) {
+		t.Fatalf("repeated removal returned %+v", got)
+	}
+	if record, _, _, err := h.s.sessions.findOrCreateFor(sessionOwner{user: a}, signatureWith(10), 0, 0, 5, 150, 700); record != nil || err != nil {
+		t.Fatalf("handshake with an account acquired before revocation = %v, %v", record, err)
+	}
+	if got := h.s.Traffic(true); len(got) != 0 {
+		t.Fatalf("final traffic was also in the active sample: %+v", got)
+	}
+}
+
+func TestEmptyMultiUserNodeStillRequiresUserToken(t *testing.T) {
+	h := newV2Harness(t, nil)
+	if accepted(h.init(signatureWith(1))) {
+		t.Fatal("tokenless session was accepted on a multi-user node")
+	}
+	h.s.AddUser("alice")
+	h.s.DelUser("alice")
+	if accepted(h.init(signatureWith(2))) {
+		t.Fatal("tokenless session was accepted after the last user was removed")
+	}
+	standalone := newV2Harness(t, func(cfg *config.ServerConfig) { cfg.NodeSecret = "" })
+	if !accepted(standalone.init(signatureWith(3))) {
+		t.Fatal("standalone node refused its session")
+	}
+}
 
 // A revoked user's live sessions must go, and only theirs.
 //

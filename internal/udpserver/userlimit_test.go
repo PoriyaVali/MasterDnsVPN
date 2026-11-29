@@ -61,6 +61,21 @@ func TestSpeedLimitCanBeChangedAndRemoved(t *testing.T) {
 	}
 }
 
+func TestReapplyingSpeedLimitPreservesBurstBalance(t *testing.T) {
+	a := &userAccount{}
+	a.setSpeedLimit(125_000)
+	bucket := a.limiter()
+	bucket.tokens = 1000
+	a.setSpeedLimit(125_000)
+	if got := a.limiter(); got != bucket || got.tokens != 1000 {
+		t.Fatal("reapplying the same rate replaced the bucket or refilled its burst")
+	}
+	a.setSpeedLimit(250_000)
+	if got := a.limiter(); got == bucket || got.rate != 250_000 {
+		t.Fatal("a changed rate was not applied")
+	}
+}
+
 // Device counting: addresses are remembered per user and age out, so a user who
 // moved networks is not counted twice forever.
 func TestOnlineAddressesAreRememberedAndExpire(t *testing.T) {

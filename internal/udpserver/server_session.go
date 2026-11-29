@@ -177,14 +177,14 @@ func (s *Server) buildSessionBusyResponse(questionPacket []byte, requestName str
 	return response
 }
 
-func (s *Server) buildSessionVPNResponse(questionPacket []byte, requestName string, record *sessionRuntimeView, packet VpnProto.Packet) []byte {
+func (s *Server) buildSessionVPNResponse(responseBuf, questionPacket []byte, requestName string, record *sessionRuntimeView, packet VpnProto.Packet) []byte {
 	if record == nil {
 		return nil
 	}
 	packet.SessionID = record.ID
 	packet.SessionCookie = record.Cookie
 	if record.v2 {
-		return buildSealedResponse(questionPacket, requestName, record.keys, packet, record.ResponseBase64)
+		return buildSealedResponse(responseBuf, questionPacket, requestName, record.keys, packet, record.ResponseBase64)
 	}
 	response, err := DnsParser.BuildVPNResponsePacket(questionPacket, requestName, packet, record.ResponseBase64)
 	if err != nil {
@@ -198,7 +198,7 @@ func (s *Server) buildSessionVPNResponse(questionPacket []byte, requestName stri
 // header nor its payload (the user's traffic, and every name they resolve
 // through the tunnel) is readable on the wire, by the censor or by another
 // subscriber holding the node key.
-func buildSealedResponse(questionPacket []byte, requestName string, keys *sessioncrypto.Keys, packet VpnProto.Packet, base64 bool) []byte {
+func buildSealedResponse(responseBuf, questionPacket []byte, requestName string, keys *sessioncrypto.Keys, packet VpnProto.Packet, base64 bool) []byte {
 	frameBuf, sealBuf := sealScratch.Get().(*[]byte), sealScratch.Get().(*[]byte)
 	defer putSealScratch(frameBuf)
 	defer putSealScratch(sealBuf)
@@ -222,15 +222,14 @@ func buildSealedResponse(questionPacket []byte, requestName string, keys *sessio
 		return nil
 	}
 	*sealBuf = sealed[:0]
-	response, err := DnsParser.BuildSealedVPNResponsePacket(questionPacket, requestName, sealed, base64)
+	response, err := DnsParser.BuildSealedVPNResponsePacketInto(responseBuf, questionPacket, requestName, sealed, base64)
 	if err != nil {
 		return nil
 	}
 	return response
 }
 
-// sealScratch holds the frame and its sealed form while a v2 answer is
-// built; only the answer itself is allocated.
+// sealScratch holds the frame and its sealed form while a v2 answer is built.
 var sealScratch = sync.Pool{New: func() any {
 	b := make([]byte, 0, 2048)
 	return &b
@@ -355,7 +354,7 @@ func (s *Server) finalizeStreamArtifacts(sessionID uint8, streamID uint16) {
 	s.removeSOCKS5SynFragmentsForStream(sessionID, streamID)
 }
 
-func (s *Server) serveQueuedOrPong(questionPacket []byte, requestName string, record *sessionRuntimeView, now time.Time) []byte {
+func (s *Server) serveQueuedOrPong(responseBuf, questionPacket []byte, requestName string, record *sessionRuntimeView, now time.Time) []byte {
 	if record == nil {
 		return nil
 	}
@@ -363,16 +362,16 @@ func (s *Server) serveQueuedOrPong(questionPacket []byte, requestName string, re
 	sessionID := record.ID
 
 	if pkt, ok := s.dequeueSessionResponse(sessionID, now); ok {
-		return s.buildSessionVPNResponse(questionPacket, requestName, record, *pkt)
+		return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, *pkt)
 	}
 
 	if record.v2 {
 		// The existing V2 AEAD nonce and full tag protect this empty PONG.
 		// Its legacy seven-byte body is ignored by clients.
-		return s.buildSessionVPNResponse(questionPacket, requestName, record, VpnProto.Packet{PacketType: Enums.PACKET_PONG})
+		return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, VpnProto.Packet{PacketType: Enums.PACKET_PONG})
 	}
 	payload := s.nextPongPayload()
-	return s.buildSessionVPNResponse(questionPacket, requestName, record, VpnProto.Packet{
+	return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, VpnProto.Packet{
 		PacketType: Enums.PACKET_PONG,
 		Payload:    payload[:],
 	})
@@ -787,7 +786,7 @@ func (s *Server) handleSessionInitRequest(questionPacket []byte, decision domain
 	//   signature                            standalone node (no users), v1
 	//   signature | token                    multi-user, v1
 	//   signature | token | v2 | device | proof   multi-user, session v2
-	// A node with registered users requires a token. v2 additionally proves the
+	// A multi-user node requires a token. v2 additionally proves the
 	// client holds the subscriber's own key (not just the token, which crosses
 	// the wire under the node key every subscriber has), and seals the session.
 	payload := vpnPacket.Payload
@@ -795,7 +794,7 @@ func (s *Server) handleSessionInitRequest(questionPacket []byte, decision domain
 	var owner sessionOwner
 	switch len(payload) {
 	case sessionInitDataSize:
-		if s.users != nil && s.users.count() > 0 {
+		if s.users != nil && (len(s.users.secret) > 0 || s.users.count() > 0) {
 			return nil // token required but missing -> reject
 		}
 	case sessionInitDataSize + UserTokenLen, sessionInitDataSize + UserTokenLen + sessioncrypto.InitTailLen:
@@ -938,7 +937,7 @@ func (s *Server) handleSessionInitRequest(questionPacket []byte, decision domain
 	if record.v2 {
 		// Sealed like everything else in the session: the ID and cookie it
 		// hands out are the session's handle, and only its owner may see them.
-		return buildSealedResponse(questionPacket, decision.RequestName, record.keys, acceptPacket, record.ResponseMode == mtuProbeModeBase64)
+		return buildSealedResponse(nil, questionPacket, decision.RequestName, record.keys, acceptPacket, record.ResponseMode == mtuProbeModeBase64)
 	}
 	response, err := DnsParser.BuildVPNResponsePacket(questionPacket, decision.RequestName, acceptPacket, record.ResponseMode == mtuProbeModeBase64)
 	if err != nil {

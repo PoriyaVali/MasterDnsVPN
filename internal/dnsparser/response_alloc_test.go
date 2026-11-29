@@ -31,12 +31,23 @@ func TestBuildTXTResponseMatchesTheTwoStepBuilder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := buildTXTResponse(query, "x.v.example.com", data, base)
+			got, err := buildTXTResponse(nil, query, "x.v.example.com", data, base)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("size=%d base=%v: responses differ", size, base)
+			}
+			dst := bytes.Repeat([]byte{0xFF}, 1536)
+			reused, err := BuildSealedVPNResponsePacketInto(dst[:0], query, "x.v.example.com", data, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(reused, want) {
+				t.Fatalf("size=%d base=%v: responses differ with a reused buffer", size, base)
+			}
+			if len(reused) <= cap(dst) && &reused[0] != &dst[0] {
+				t.Fatalf("size=%d base=%v: response did not reuse the buffer", size, base)
 			}
 		}
 	}

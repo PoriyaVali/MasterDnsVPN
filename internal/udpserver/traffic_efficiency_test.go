@@ -53,7 +53,7 @@ func TestV2EmptyPongPreservesFullAuthentication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			legacy := buildSealedResponse(query, parsed.FirstQuestion.Name, keys, VpnProto.Packet{
+			legacy := buildSealedResponse(nil, query, parsed.FirstQuestion.Name, keys, VpnProto.Packet{
 				SessionID: accept.SessionID, SessionCookie: accept.SessionCookie, PacketType: Enums.PACKET_PONG, Payload: []byte("PO:1234"),
 			}, base64Mode)
 			wantSaving := 7
@@ -72,7 +72,7 @@ func TestV2EmptyPongPreservesFullAuthentication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			oldResponse := buildSealedResponse(oldQuery, oldParsed.FirstQuestion.Name, keys, VpnProto.Packet{
+			oldResponse := buildSealedResponse(nil, oldQuery, oldParsed.FirstQuestion.Name, keys, VpnProto.Packet{
 				SessionID: accept.SessionID, SessionCookie: accept.SessionCookie, PacketType: Enums.PACKET_PONG, Payload: []byte("PO:1234"),
 			}, base64Mode)
 			if got := len(oldQuery) - len(query); got != 11 {

@@ -362,6 +362,12 @@ func (s *sessionStore) findOrCreateFor(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// A handshake can already have looked up its account when revocation
+	// starts. Check under the same session lock used to sweep that account.
+	if owner.user != nil && owner.user.revoked.Load() {
+		return nil, false, nil, nil
+	}
+
 	s.expireReuseLocked(nowUnixNano)
 
 	if sessionID, ok := s.bySig[signature]; ok {
