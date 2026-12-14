@@ -438,6 +438,32 @@ func (c *Client) newDiscoveryConfig() DiscoveryConfig {
 	}
 }
 
+// mtuRecordingProber remembers which resolvers passed the MTU test, so the
+// patient pass retries only those that did not answer it in time.
+type mtuRecordingProber struct {
+	ResolverProber
+	passed sync.Map // Connection.Key -> struct{}
+}
+
+func (p *mtuRecordingProber) ProbeMTU(ctx context.Context, conn Connection, maxUploadPayload int) (MTUProbeResult, error) {
+	res, err := p.ResolverProber.ProbeMTU(ctx, conn, maxUploadPayload)
+	if err == nil && res.Success {
+		p.passed.Store(conn.Key, struct{}{})
+	}
+	return res, err
+}
+
+// notPassed is conns without those that passed the MTU test.
+func (p *mtuRecordingProber) notPassed(conns []Connection) []Connection {
+	out := conns[:0:0]
+	for _, conn := range conns {
+		if _, ok := p.passed.Load(conn.Key); !ok {
+			out = append(out, conn)
+		}
+	}
+	return out
+}
+
 func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 	if c.balancer == nil && c.resolverPool == nil {
 		return ErrNoValidConnections
@@ -458,7 +484,7 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 	c.logMTUStart(workerCount)
 	c.prepareMTUSuccessOutputFile()
 
-	prober := NewUDPResolverProber(c)
+	prober := &mtuRecordingProber{ResolverProber: NewUDPResolverProber(c)}
 	pool := c.resolverPool
 	if pool == nil && c.balancer != nil {
 		pool = c.balancer.pool
@@ -478,11 +504,18 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 	// resolver can answer in seconds, and the scan gives each probe only
 	// MTU_TEST_TIMEOUT (1.5-2 s from the app). Then no resolver passed, the
 	// client rescanned with the same timeout forever, and never connected.
-	// When too few pass, the ones that failed get patient probes.
+	// When too few pass, the ones that did not answer the MTU test get
+	// patient probes.
+	//
+	// ⚠️ Only those: a resolver that passed the MTU test and then failed the
+	// micro-burst is lossy, not slow, and a patient retry fails it again. The
+	// first version retried every resolver that was not admitted, and on a
+	// path with 20% loss each way that cost 20 s of startup (4.8 s before
+	// FastStart; measured in server/challenge_test.go, heavyloss).
 	if c.balancer != nil {
 		if active := c.balancer.ActiveConnections(); len(active) < patientScanBelow {
 			if patient := patientProbeTimeout(c.mtuTestTimeout); patient > c.mtuTestTimeout {
-				failed := connectionsNotIn(scanConnections, active)
+				failed := prober.notPassed(connectionsNotIn(scanConnections, active))
 				if len(failed) > 0 {
 					if c.log != nil {
 						c.log.Warnf("<yellow>Only %d of %d resolvers answered the MTU test in %v; trying the others with %v probes</yellow>",
