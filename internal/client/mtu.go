@@ -435,7 +435,21 @@ func (c *Client) newDiscoveryConfig() DiscoveryConfig {
 		OnMTUSuccess: func(conn Connection) {
 			c.appendMTUSuccessLine(&conn)
 		},
+		EarlyReadyMin:   patientScanBelow,
+		EarlyReadyGrace: earlyReadyGrace(c.mtuProbeTimeout()),
 	}
+}
+
+// earlyReadyGrace is how long startup waits for the remaining resolvers once
+// patientScanBelow have passed the MTU test: two probe timeouts, so a lossy
+// resolver gets its retry, but not the 10-20 s a resolver with a 1-2 s round
+// trip needs for its MTU search, or the retries of a list of dead ones
+// (server/challenge_test.go: mixed 21 s, biglist 18 s before).
+func earlyReadyGrace(probeTimeout time.Duration) time.Duration {
+	if grace := 2 * probeTimeout; grace > 3*time.Second {
+		return grace
+	}
+	return 3 * time.Second
 }
 
 // mtuRecordingProber remembers which resolvers passed the MTU test, so the
@@ -526,12 +540,13 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 					patientCfg.FastStart = true
 					patientCfg.TargetResolvers = max(1, min(cfg.TargetResolvers, patientScanEnough))
 					patientCfg.Parallelism = min(workerCount, len(failed))
-					// The micro-burst that qualifies a resolver after its MTU
-					// test waits as long as the patient probes do.
-					patientCfg.MicroBurstTimeout = patient
-					if cfg.MicroBurstTimeout > patient {
-						patientCfg.MicroBurstTimeout = cfg.MicroBurstTimeout
-					}
+					// No micro-burst here: this pass runs because too few
+					// resolvers qualified, so one that answers at all is
+					// admitted, and the balancer's loss tracking ranks it.
+					// On a throttled path (1.7 s round trip) the burst cost
+					// 6 s of startup (server/challenge_test.go, throttled).
+					patientCfg.MicroBurstEnabled = false
+					patientCfg.EarlyReadyMin = 0
 					err := NewDiscoveryEngine(patientCfg, prober, pool, c.log).Run(ctx, failed)
 					c.mtuPatientTimeout.Store(0)
 					if ctx != nil && ctx.Err() != nil {

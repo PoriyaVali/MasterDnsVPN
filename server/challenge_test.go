@@ -377,6 +377,12 @@ func runChallenge(t *testing.T, idx int, sc challengeScenario) string {
 	pwg.Wait()
 	ptook := time.Since(pstart)
 
+	// MDNS_CHALLENGE_HOLD=<seconds> keeps the client running afterwards, to
+	// watch the background recheck in the MDNS_CHALLENGE_LOG=INFO output.
+	if hold, err := time.ParseDuration(os.Getenv("MDNS_CHALLENGE_HOLD") + "s"); err == nil && hold > 0 {
+		time.Sleep(hold)
+	}
+
 	return fmt.Sprintf("RESULT %-10s ready=%5dms connect[%s fail=%d] chat[%s fail=%d] download=%s took=%v%s q/KiB=%.1f parallel=%.1fKiB/s pfail=%d ptail=%d startup_queries=%d%s",
 		sc.name, ready.Milliseconds(), connect, connectFail, chat, chatFail, dl, took.Round(100*time.Millisecond), tailNote,
 		queriesPerKiB, kib(pgot.Load(), ptook), pfail.Load(), ptail.Load(), upAtReady, after)

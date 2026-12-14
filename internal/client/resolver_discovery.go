@@ -85,6 +85,16 @@ type DiscoveryConfig struct {
 
 	// OnMTUSuccess is an optional callback invoked when a candidate connection successfully passes MTU probing.
 	OnMTUSuccess func(conn Connection)
+
+	// EarlyReadyMin and EarlyReadyGrace bound how long a FastStart scan waits
+	// for slow or dead resolvers once enough have passed: when EarlyReadyMin
+	// endpoints have passed the MTU test, the batch waits EarlyReadyGrace (or
+	// as long as those took, if longer) for the rest, then stops, and the
+	// scan ends if EarlyReadyMin pass the micro-burst too. Resolvers it
+	// stopped stay untested, for the inactive recheck to finish in the
+	// background. Zero EarlyReadyMin waits for every resolver, as before.
+	EarlyReadyMin   int
+	EarlyReadyGrace time.Duration
 }
 
 // DiscoveryEngine coordinates candidate batching, worker pool parallelism, quota tracking,
@@ -181,6 +191,12 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 		qualifiedEndpoints[connectionEndpointKey(conn)] = struct{}{}
 	}
 
+	earlyReadyMin := 0
+	if fastStart && e.cfg.EarlyReadyMin > 0 && e.cfg.EarlyReadyMin < targetValidResolvers {
+		earlyReadyMin = e.cfg.EarlyReadyMin
+	}
+	scanStarted := time.Now()
+
 	// Phase 2: Candidate Batching Loop (Outer Replenishment Loop)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -212,6 +228,9 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 		var batchMu sync.Mutex
 		batchEndpoints := make(map[EndpointKey]struct{})
 		var batchValidConns []Connection
+		var earlyTimer *time.Timer
+		earlyStopped := &atomic.Bool{}
+		qualifiedBefore := len(qualifiedEndpoints)
 
 		recordBatchValid := func(conn Connection) {
 			batchMu.Lock()
@@ -221,8 +240,19 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 			if _, alreadyQual := qualifiedEndpoints[epKey]; !alreadyQual {
 				if _, exists := batchEndpoints[epKey]; !exists {
 					batchEndpoints[epKey] = struct{}{}
-					if batchUniqueValid.Add(1) >= int32(needed) && fastStart {
+					valid := batchUniqueValid.Add(1)
+					if valid >= int32(needed) && fastStart {
 						cancelBatch()
+					}
+					if earlyReadyMin > 0 && earlyTimer == nil && qualifiedBefore+int(valid) >= earlyReadyMin {
+						grace := e.cfg.EarlyReadyGrace
+						if took := time.Since(scanStarted); took > grace {
+							grace = took
+						}
+						earlyTimer = time.AfterFunc(grace, func() {
+							earlyStopped.Store(true)
+							cancelBatch()
+						})
 					}
 				}
 			}
@@ -302,6 +332,11 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 			close(jobs)
 			wg.Wait()
 		}
+		batchMu.Lock()
+		if earlyTimer != nil {
+			earlyTimer.Stop()
+		}
+		batchMu.Unlock()
 		cancelBatch()
 
 		if err := ctx.Err(); err != nil {
@@ -332,6 +367,9 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 			for _, conn := range e.pool.ActiveResolvers() {
 				qualifiedEndpoints[connectionEndpointKey(conn)] = struct{}{}
 			}
+			if earlyStopped.Load() && len(qualifiedEndpoints) >= earlyReadyMin {
+				break
+			}
 			continue
 		}
 
@@ -352,7 +390,14 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 			qualifiedEndpoints[connectionEndpointKey(conn)] = struct{}{}
 		}
 
-		// Phase 6: Replenishment check occurs at top of Phase 2 loop
+		// Phase 6: Replenishment check occurs at top of Phase 2 loop, unless
+		// the batch stopped waiting for slow resolvers and enough qualified.
+		if earlyStopped.Load() && len(qualifiedEndpoints) >= earlyReadyMin {
+			if e.log != nil {
+				e.log.Infof("<green>%d resolvers qualified; the rest are tested in the background</green>", len(qualifiedEndpoints))
+			}
+			break
+		}
 	}
 
 	// Fill qualified vacancies before applying the startup endpoint quota.
@@ -516,7 +561,7 @@ func (e *DiscoveryEngine) runMicroBurstQualification(
 					effectiveUp = conn.UploadMTUBytes
 				}
 
-				burstResult := e.prober.ProbeBurst(ctx, conn, packetCount, effectiveDown, effectiveUp, timeout)
+				burstResult := e.prober.ProbeBurst(ctx, conn, packetCount, effectiveDown, effectiveUp, burstTimeoutFor(conn, timeout))
 				if ctx.Err() != nil {
 					e.pool.CancelChecking(conn)
 					continue
@@ -558,4 +603,18 @@ func (e *DiscoveryEngine) runMicroBurstQualification(
 
 	e.pool.AdmitStartupBatch(results)
 	return results
+}
+
+// burstTimeoutFor bounds a resolver's micro-burst by what its MTU test
+// measured: three of its round trips and a margin, within timeout. The burst
+// waits for every answer, so with the plain timeout one lost packet - one
+// burst in two at 5% loss each way - held startup for the whole MTU timeout.
+func burstTimeoutFor(conn Connection, timeout time.Duration) time.Duration {
+	const margin = 300 * time.Millisecond
+	if rt := conn.MTUResolveTime; rt > 0 {
+		if adaptive := 3*rt + margin; adaptive < timeout {
+			return adaptive
+		}
+	}
+	return timeout
 }

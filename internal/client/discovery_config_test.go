@@ -60,7 +60,11 @@ func TestDiscoveryEngine_ProbeConfiguration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, pool, _ := createTestDiscoverySetup(2)
-			prober := &configRecordingProber{NewFakeResolverProber(), make(chan observedBurstConfig, 2)}
+			fake := NewFakeResolverProber()
+			// No measured round trip: the configured timeout reaches the
+			// probe unshortened (burstTimeoutFor).
+			fake.defaultMTU.ResolveTime = 0
+			prober := &configRecordingProber{fake, make(chan observedBurstConfig, 2)}
 			cfg := DiscoveryConfig{
 				MicroBurstEnabled: true, MicroBurstPacketCount: tc.packets,
 				MicroBurstTimeout: tc.timeout,
