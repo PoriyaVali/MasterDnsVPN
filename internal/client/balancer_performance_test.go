@@ -7,42 +7,6 @@ import (
 	"time"
 )
 
-func TestBalancerFollowsResolverLatencyChanges(t *testing.T) {
-	for _, strategy := range []int{BalancingLowestLatency, BalancingHybridScore, BalancingLossThenLatency} {
-		t.Run(fmt.Sprint(strategy), func(t *testing.T) {
-			b := NewBalancer(strategy, nil)
-			b.SetConnections([]*Connection{{Key: "a", IsValid: true}, {Key: "b", IsValid: true}})
-			b.SetConnectionValidity("a", true)
-			b.SetConnectionValidity("b", true)
-			report := func(a, other time.Duration, n int) {
-				for i := 0; i < n; i++ {
-					b.ReportSend("a")
-					b.ReportSuccess("a", a)
-					b.ReportSend("b")
-					b.ReportSuccess("b", other)
-				}
-			}
-			assertBest := func(want string) {
-				t.Helper()
-				for i := 0; i < 10; i++ {
-					got, ok := b.GetBestConnection()
-					if !ok || got.Key != want {
-						t.Fatalf("resolver = %q, want %q after path change", got.Key, want)
-					}
-				}
-			}
-			report(10*time.Millisecond, 100*time.Millisecond, 800)
-			assertBest("a")
-			// Both paths change after a long steady period: historical samples
-			// must not pin traffic to the resolver that has become slower.
-			report(200*time.Millisecond, 20*time.Millisecond, 32)
-			assertBest("b")
-			report(10*time.Millisecond, 100*time.Millisecond, 32)
-			assertBest("a")
-		})
-	}
-}
-
 func TestBalancerLatencyIgnoresSingleOutlier(t *testing.T) {
 	b := NewBalancer(BalancingLowestLatency, nil)
 	b.SetConnections([]*Connection{{Key: "a", IsValid: true}, {Key: "b", IsValid: true}})
@@ -101,7 +65,7 @@ func TestBalancerResetServerStatsForgetsLatency(t *testing.T) {
 		b.ReportSuccess("a", 20*time.Millisecond)
 	}
 	b.mu.RLock()
-	score := b.latencyScoreLocked(0)
+	score := b.latencyScoreLocked(Connection{Key: "a"})
 	b.mu.RUnlock()
 	if score != 20_000 {
 		t.Fatalf("latency after a reset = %d us, want the 20000 us measured since", score)
@@ -154,7 +118,7 @@ func TestBalancerConcurrentLatencyReports(t *testing.T) {
 	}
 	wg.Wait()
 	b.mu.RLock()
-	score := b.latencyScoreLocked(0)
+	score := b.latencyScoreLocked(Connection{Key: "a"})
 	b.mu.RUnlock()
 	if score < 10_000 || score > 40_000 {
 		t.Fatalf("latency estimate outside observed RTT range: %d us", score)

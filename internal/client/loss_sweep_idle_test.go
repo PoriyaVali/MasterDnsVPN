@@ -34,11 +34,9 @@ func TestALossIsStillCountedOnTimeAfterAQuietSpell(t *testing.T) {
 		AutoDisableTimeoutServers:       true,
 		AutoDisableTimeoutWindowSeconds: 30,
 	}, "a", "b", "c")
-	c.tunnelPacketTimeout = 10 * time.Second
+	// A query is lost once the tunnel packet timeout passes unanswered.
+	c.tunnelPacketTimeout = 600 * time.Millisecond
 	stats := c.balancer.statsForKey("a")
-	for i := 0; i < 20; i++ {
-		stats.observeRTT(50 * time.Millisecond) // its loss timeout is the 600 ms floor
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

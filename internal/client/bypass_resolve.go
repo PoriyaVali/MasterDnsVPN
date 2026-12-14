@@ -17,7 +17,7 @@ const bypassDNSTimeout = 2 * time.Second
 
 // resolveBypassDirect answers a DNS query without the tunnel.
 //
-// 🔑 The socket is dialled through dialUDPResolver, which applies the same
+// 🔑 The socket is dialled through dialProtectedUDP, which applies the same
 // protect control every other outbound socket here uses. Without it the query
 // would leave through the TUN this client is itself providing - straight into
 // the tunnel it was trying to avoid, and on Android into a routing loop.
@@ -68,7 +68,7 @@ func (c *Client) resolveBypassDirect(query []byte) []byte {
 
 // queryResolverOnce sends one query to one resolver and returns its reply.
 func queryResolverOnce(srv string, query []byte, deadline time.Time) []byte {
-	conn, err := dialUDPResolver(srv)
+	conn, err := dialProtectedUDP(srv)
 	if err != nil {
 		return nil
 	}

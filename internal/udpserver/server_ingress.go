@@ -36,6 +36,16 @@ func (s *Server) handlePacketFrom(responseBuf, packet []byte, from clientAddr) [
 		return s.buildNoDataResponseLogged(packet, "request-parse-failed")
 	}
 
+	return s.handleParsedPacket(responseBuf, packet, parsed, nil, from)
+}
+
+// handleParsedPacket answers a query parsed already, as the UDP fallback's
+// reader parses each datagram to tell DNS from other traffic.
+func (s *Server) handleParsedPacket(responseBuf, packet []byte, parsed DnsParser.LitePacket, err error, from clientAddr) []byte {
+	if err != nil || parsed.Header.QR != 0 {
+		return nil
+	}
+
 	if !parsed.HasQuestion {
 		return s.buildNoDataResponseLogged(packet, "request-has-no-question")
 	}
@@ -217,4 +227,10 @@ func (s *Server) buildOrphanSealedDropResponse(questionPacket []byte, requestNam
 	}
 	s.logInvalidSessionDrop("sealed frame for a gone session", sessionID, 0, 0, mode)
 	return s.buildInvalidSessionErrorResponse(questionPacket, requestName, sessionID, mode)
+}
+
+// HandlePacket processes an incoming raw DNS query packet and returns the
+// generated DNS response.
+func (s *Server) HandlePacket(packet []byte) []byte {
+	return s.handlePacket(packet, "")
 }

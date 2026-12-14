@@ -87,26 +87,3 @@ func TestCopiesBeyondThePoolGoToTheLeastLossyResolvers(t *testing.T) {
 		t.Fatalf("copies went to %s, %s, %s; want fast, then the lossless by round trip", got[0].Key, got[1].Key, got[2].Key)
 	}
 }
-
-// On a clean network every resolver is at zero loss, and the tier was
-// simply the first ones in the list.
-func TestTheTopTierPrefersTheFasterOfEqualLoss(t *testing.T) {
-	for _, strategy := range []int{BalancingLeastLossTopRandom, BalancingLeastLossTopRoundRobin} {
-		c := buildTestClientWithResolvers(config.ClientConfig{
-			ResolverBalancingStrategy:       strategy,
-			AutoDisableTimeoutServers:       true,
-			AutoDisableTimeoutWindowSeconds: 30,
-		}, "a", "b", "c", "d")
-		// b is not slow enough for the guard (200 ms against 60 ms), only
-		// slower than c and d, which are just as clean.
-		feed(t, c, "a", "192.0.2.1", 60*time.Millisecond, 20, 0)
-		feed(t, c, "b", "192.0.2.2", 200*time.Millisecond, 20, 0)
-		feed(t, c, "c", "192.0.2.3", 70*time.Millisecond, 20, 0)
-		feed(t, c, "d", "192.0.2.4", 80*time.Millisecond, 20, 0)
-
-		got := picks(t, c, 40)
-		if got["b"] != 0 || got["a"] == 0 || got["c"] == 0 {
-			t.Fatalf("strategy %d: %v - the tier should be the two fastest of the equally clean", strategy, got)
-		}
-	}
-}

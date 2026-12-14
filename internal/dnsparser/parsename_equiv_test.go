@@ -7,8 +7,10 @@ import (
 	"testing"
 )
 
-// referenceParseName is parseName as it was before it measured names first.
-// The rewrite must agree with it on every input: name, offset and error.
+// referenceParseName is parseName as it was before it measured names first,
+// with upstream's later checks: a pointer must point back past the header,
+// and a name is at most 255 bytes on the wire. The rewrite must agree with it
+// on every input: name, offset and error.
 func referenceParseName(data []byte, offset int) (string, int, error) {
 	dataLen := len(data)
 	if offset >= dataLen {
@@ -20,6 +22,7 @@ func referenceParseName(data []byte, offset int) (string, int, error) {
 		origNext = offset
 		name     strings.Builder
 		hasLabel bool
+		wireLen  = 1
 	)
 	for {
 		if offset >= dataLen {
@@ -38,7 +41,7 @@ func referenceParseName(data []byte, offset int) (string, int, error) {
 				return "", origNext, ErrInvalidName
 			}
 			ptr := int(binary.BigEndian.Uint16(data[offset:offset+2]) & 0x3FFF)
-			if ptr >= dataLen {
+			if ptr < dnsHeaderSize || ptr >= offset || ptr >= dataLen {
 				return "", origNext, ErrInvalidName
 			}
 			if !jumped {
@@ -52,6 +55,10 @@ func referenceParseName(data []byte, offset int) (string, int, error) {
 		if length > 63 {
 			return "", origNext, ErrInvalidName
 		}
+		if wireLen+length+1 > maxNameWireLength {
+			return "", origNext, ErrInvalidName
+		}
+		wireLen += length + 1
 		offset++
 		end := offset + length
 		if end > dataLen {

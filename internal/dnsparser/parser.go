@@ -17,12 +17,14 @@ var (
 	ErrInvalidName     = errors.New("invalid dns name")
 	ErrInvalidQuestion = errors.New("invalid dns question section")
 	ErrInvalidAnswer   = errors.New("invalid dns resource record section")
+	ErrNotDNSMessage   = errors.New("packet does not look like a complete dns message")
 	ErrNotDNSRequest   = errors.New("packet does not look like a supported dns request")
 )
 
 const (
-	dnsHeaderSize = 12
-	maxNameJumps  = 10
+	dnsHeaderSize     = 12
+	maxNameJumps      = 10
+	maxNameWireLength = 255
 )
 
 type Header struct {
@@ -90,6 +92,42 @@ func ParseDNSRequestLite(data []byte) (LitePacket, error) {
 	header := parseHeader(data)
 	if !isLikelyDNSRequestHeader(header) {
 		return LitePacket{}, ErrNotDNSRequest
+	}
+
+	return parsePacketLiteWithHeader(data, header)
+}
+
+// ParseDNSDatagramLite parses a complete, structurally plausible DNS request or
+// response. Unlike ParseDNSRequestLite, it validates every declared section and
+// rejects trailing data so callers can use success as a routing boundary.
+func ParseDNSDatagramLite(data []byte) (LitePacket, error) {
+	if len(data) < dnsHeaderSize {
+		return LitePacket{}, ErrPacketTooShort
+	}
+
+	header := parseHeader(data)
+	if !isLikelyDNSMessageHeader(header) {
+		return LitePacket{}, ErrNotDNSMessage
+	}
+
+	offset, err := skipQuestions(data, dnsHeaderSize, int(header.QDCount))
+	if err != nil {
+		return LitePacket{}, err
+	}
+	offset, err = skipResourceRecords(data, offset, int(header.ANCount))
+	if err != nil {
+		return LitePacket{}, err
+	}
+	offset, err = skipResourceRecords(data, offset, int(header.NSCount))
+	if err != nil {
+		return LitePacket{}, err
+	}
+	offset, err = skipResourceRecords(data, offset, int(header.ARCount))
+	if err != nil {
+		return LitePacket{}, err
+	}
+	if offset != len(data) {
+		return LitePacket{}, ErrNotDNSMessage
 	}
 
 	return parsePacketLiteWithHeader(data, header)
@@ -296,6 +334,7 @@ func measureName(data []byte, offset int) (int, int, error) {
 		jumps    int
 		origNext = offset
 		size     int
+		wireLen  = 1
 	)
 
 	for {
@@ -317,7 +356,9 @@ func measureName(data []byte, offset int) (int, int, error) {
 				return 0, origNext, ErrInvalidName
 			}
 			ptr := int(binary.BigEndian.Uint16(data[offset:offset+2]) & 0x3FFF)
-			if ptr >= dataLen {
+			// A pointer must point back into the message past the header,
+			// which also rules out loops (RFC 1035 4.1.4).
+			if ptr < dnsHeaderSize || ptr >= offset || ptr >= dataLen {
 				return 0, origNext, ErrInvalidName
 			}
 			if !jumped {
@@ -332,6 +373,10 @@ func measureName(data []byte, offset int) (int, int, error) {
 		if length > 63 {
 			return 0, origNext, ErrInvalidName
 		}
+		if wireLen+length+1 > maxNameWireLength {
+			return 0, origNext, ErrInvalidName
+		}
+		wireLen += length + 1
 
 		offset++
 		end := offset + length

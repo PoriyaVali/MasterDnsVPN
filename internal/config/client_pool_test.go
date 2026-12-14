@@ -93,7 +93,9 @@ func TestLoadBalancedTOMLExpandsServers(t *testing.T) {
 	if b.RX_TX_Workers != 12 {
 		t.Fatalf("server b RX_TX_WORKERS = %d", b.RX_TX_Workers)
 	}
-	if len(b.Resolvers) != 2 || b.Resolvers[0].IP != "149.112.112.112" || b.Resolvers[0].Port != 5353 {
+	// Resolvers keep the order they are written in (upstream no longer sorts
+	// them, so a ranked list stays ranked).
+	if len(b.Resolvers) != 2 || b.Resolvers[1].IP != "149.112.112.112" || b.Resolvers[1].Port != 5353 {
 		t.Fatalf("server b inline resolvers = %+v", b.Resolvers)
 	}
 	for _, p := range cfg.ServerProfiles {

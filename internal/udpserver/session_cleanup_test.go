@@ -86,7 +86,7 @@ func TestServeClosesActiveUpstreamWhenStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- h.s.serve(ctx, []*net.UDPConn{conn}) }()
+	go func() { done <- h.s.serve(ctx, []*net.UDPConn{conn}, 1, nil) }()
 	cancel()
 	select {
 	case <-done:

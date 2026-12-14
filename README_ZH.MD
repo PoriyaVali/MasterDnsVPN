@@ -7,11 +7,9 @@
 
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/masterking32/MasterDnsVPN)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/5c7b2ce0-0af6-4648-8ded-fd1e847096cd.svg)](https://oosmetrics.com/achievement/5c7b2ce0-0af6-4648-8ded-fd1e847096cd)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/355e590f-9b4a-4015-bb8c-a7f27b721711.svg)](https://oosmetrics.com/achievement/355e590f-9b4a-4015-bb8c-a7f27b721711)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/4b98a42e-bf63-4f55-a382-0f10359a5e20.svg)](https://oosmetrics.com/achievement/4b98a42e-bf63-4f55-a382-0f10359a5e20)
 
-<a href="https://trendshift.io/repositories/23688" target="_blank"><img src="https://trendshift.io/api/badge/repositories/23688" alt="masterking32%2FMasterDnsVPN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/23688" target="_blank"><img src="https://trendshift.io/api/badge/repositories/23688" alt="masterking32%2FMasterDnsVPN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/daily?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/weekly?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/monthly?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a>
+<a href="https://sourceforge.net/projects/masterdnsvpn/" target="_blank" rel="noopener noreferrer"><img src="https://a.fsdn.com/con/app/syndication/badge_img_direct/oss-rising-star/oss-rising-star/?variant_id=sf" alt="MasterDnsVPN | SourceForge" width="55" height="55"/></a>
 
 ### 📊 MasterDnsVPN 与同类项目的对比
 
@@ -290,6 +288,8 @@ sudo firewall-cmd --reload
 * linux/arm64/v8
 * linux/mips64le
 
+镜像包含全部五种架构的服务器及其配置模板。首次启动无需下载文件，并会重复使用 `/data` 中已有的配置和密钥。最小运行环境不包含 shell 或软件包管理器。
+
 ---
 
 #### 第 2.2.3 节：🚀 快速开始
@@ -494,19 +494,23 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 
 #### 命令行参数
 
-两个二进制文件都支持以下参数：
+客户端和服务端支持以下命令行标志（所有 `client_config.toml` 配置项也可以通过 CLI 标志覆盖）：
 
-| 参数 | 说明 |
-| :--- | :--- |
-| `-config` | 配置文件路径 |
-| `-log` | 可选的日志文件路径 |
-| `-version` | 打印版本并退出 |
+| 参数 | 别名 | 目标 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `-config` | `-c` | 双端 | 配置文件路径（默认：`client_config.toml` / `server_config.toml`） |
+| `-resolvers` | `-r` | 客户端 | 自定义解析器文件路径覆盖（默认：`client_resolvers.txt`） |
+| `-domains` | `-d` | 客户端 | 逗号分隔的隧道域名覆盖 |
+| `-encryption-key` | `-k` | 客户端 | 加密密钥覆盖 |
+| `-log` | `-l` | 双端 | 可选的日志文件路径 |
+| `-version` | `-v` | 双端 | 打印版本并退出 |
+| `-help` | `-h` | 双端 | 显示帮助信息及所有可用的标志覆盖项 |
 
 示例：
 
 ```bash
 ./masterdnsvpn-server -config server_config.toml -log server.log
-./masterdnsvpn-client -config client_config.toml -log client.log
+./masterdnsvpn-client -config client_config.toml -resolvers my_resolvers.txt -log client.log
 ```
 
 ---
@@ -526,19 +530,34 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 
 `client_resolvers.txt` 中接受的格式：
 
-- `IP`
-- `IP:PORT`
-- `CIDR`
-- `CIDR:PORT`
+- `IP`（IPv4 或不带方括号的 IPv6）
+- `IP:PORT`（IPv4 或 `[IPv6]:PORT`）
+- `CIDR`（例如 `192.168.1.0/24`）
+- `CIDR:PORT`（例如 `192.168.1.0/24:5300`）
+- 注释（以 `#` 开头的行）
 
 示例：
 
 ```text
+# >>> MASTERDNSVPN AUTO-RANKED BEST RESOLVERS (Do not edit this block) <<<
+# Last updated: 2026-08-17 18:00:00
+1.1.1.1
+8.8.8.8:53
+192.168.10.5:5300
+# <<< END MASTERDNSVPN AUTO-RANKED BEST RESOLVERS >>>
+
+# --- 自定义解析器与子网 ---
+# Cloudflare DNS
+1.1.1.1
+
+# Google DNS
 8.8.8.8
-1.1.1.1:53
-9.9.9.0/24
-208.67.222.0/24:5353
+
+# 本地 ISP 子网
+192.168.10.0/24:5300
 ```
+
+> 💡 **智能热启动（Smart Warm-Start）：** 客户端严格保留 `client_resolvers.txt` 的行顺序。启用 `AUTO_SAVE_RANKED_RESOLVERS = true` 时，客户端会自动跟踪并在文件顶部的托管块中持久化已验证的最快解析器。该块下方的所有自定义注释、格式和子网均保持原样。FastStart 会在后续启动中优先测试这些排名前列的解析器，从而缩短初始连接时间。
 
 ---
 
@@ -574,7 +593,7 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | `PROTOCOL_TYPE` | `"SOCKS5"` | `"SOCKS5"` 或 `"TCP"` | 选择客户端对外暴露的本地服务模式。<br>`SOCKS5` 是常规使用的默认且推荐的模式。<br>`TCP` 在你希望将流量转发到一个固定的远程目标，而非给应用提供 SOCKS 代理时很有用。 |
 | `DOMAINS` | `["v.example.com"]` | 非空的字符串列表 | 这些是用于构建 DNS 请求的隧道域名。<br>这里的每个域名都必须属于你在服务端配置的同一条隧道。<br>如果此列表有误，客户端可能会构建出有效的 DNS 查询，但服务器会直接忽略它们。 |
 | `DATA_ENCRYPTION_METHOD` | `1` | `0..5` | 必须与服务端匹配。<br>`0=None`、`1=XOR`、`2=ChaCha20`、`3=AES-128-GCM`、`4=AES-192-GCM`、`5=AES-256-GCM`。<br>XOR 轻量但较弱。AEAD 模式更强但开销更大。 |
-| `ENCRYPTION_KEY` | `""` | 字符串 | 客户端编解码器使用的共享密钥。<br>它必须与服务端的加密密钥完全相同。<br>如果密钥错误，数据包可能被解析为乱码，隧道将无法工作。 |
+| `ENCRYPTION_KEY` | `""` | 字符串 | 客户端编解码器使用的共享密钥。<br>它必须与服务端的加密密钥完全相同。<br>如果密钥错误，数据包可能被解析为乱码，隧道将无法工作。<br>当 `DATA_ENCRYPTION_METHOD` 为 `0` 时不需要设置。 |
 
 ### 3.4.2) 🧦 本地代理
 
@@ -604,14 +623,16 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 
 | 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
 | :--- | :--- | :--- | :--- |
-| `RESOLVER_BALANCING_STRATEGY` | `2` | `0..8` | 选择解析器的方式。<br>`0/2` = 轮询（Round Robin）、`1` = 随机、`3` = 最小丢包、`4` = 最低延迟、`5` = 混合评分、`6` = 先丢包后延迟、`7` = 最小丢包前列随机、`8` = 最小丢包前列轮询。<br>混合模式使用加权综合评分。先丢包后延迟模式先按丢包筛选出候选名单，然后在该层中优先选择更低延迟，并在几乎相当的前列候选之间轮换。前列随机模式从最佳丢包层中随机挑选，以免负载固定在单个解析器上。前列轮询模式以确定性的轮换方式循环遍历同一最佳丢包层。 |
+| `RESOLVER_BALANCING_STRATEGY` | `9` | `0..9` | 选择解析器的方式。<br>`0/2` = 轮询（Round Robin）、`1` = 随机、`3` = 最小丢包、`4` = 最低延迟、`5` = 混合评分、`6` = 先丢包后延迟、`7` = 最小丢包前列随机、`8` = 最小丢包前列轮询、`9` = 综合评分排序（默认）。<br>默认模式（9）依据与诊断与池比较共享的统一综合评分（RTT、丢包率、实测吞吐量）进行流量路由。 |
 | `PACKET_DUPLICATION_COUNT` | `2` | 代码中会钳制到有效范围 | 常规出站数据包的冗余复制次数。<br>较高的值会增加流量成本，但能提升弱链路上的生存能力。 |
 | `SETUP_PACKET_DUPLICATION_COUNT` | `2` | 代码中会钳制到有效范围 | 与 `PACKET_DUPLICATION_COUNT` 类似，但用于对建立过程敏感的数据包，例如流创建及其他关键控制事件。 |
 | `STREAM_RESOLVER_FAILOVER_RESEND_THRESHOLD` | `2` | 若 `<1` 则使用回退值 | 如果某条流在同一首选解析器上累积了反复的重发压力，客户端可能会将该流故障切换到另一个解析器。<br>此阈值控制切换发生的速度。 |
 | `STREAM_RESOLVER_FAILOVER_COOLDOWN` | `2.5` | 若 `<=0` 则使用回退值 | 同一条流两次故障切换之间的最小延迟。<br>这可防止在解析器之间发生不稳定的来回振荡。 |
-| `RECHECK_INACTIVE_SERVERS_ENABLED` | `true` | `true/false` | 为当前被禁用或不健康的解析器启用后台重新检查。<br>如果禁用，一旦解析器变得不可用，它将一直保持禁用状态，直到重启或手动重建。 |
+| `RECHECK_INACTIVE_SERVERS_ENABLED` | `true` | `true/false` | 为当前被禁用或不健康的解析器启用后台重新检查。<br>同时激活 **FastStart**：验证 `RX_TX_WORKERS` 个可用解析器后立即连接，并在后台扫描其余解析器。<br>如果禁用，一旦解析器变得不可用，它将一直保持禁用状态，直到重启。 |
+| `AUTO_SAVE_RANKED_RESOLVERS` | `true` | `true/false` | 自动将性能最佳的解析器保存到 `client_resolvers.txt` 文件头部的托管块中。<br>在下次启动时，FastStart 将直接使用这些已验证的最快解析器，无需从头扫描整个列表。<br>保留块下方的所有用户自定义注释和子网。 |
 | `AUTO_DISABLE_TIMEOUT_SERVERS` | `true` | `true/false` | 启用对持续超时且无任何成功活动的解析器的自动禁用。 |
 | `AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS` | `30.0` | 若 `<=0` 则使用回退值 | 用于判断某解析器是否仅有超时的时间窗口。<br>如果此窗口内的所有观察结果都是超时，该解析器可能会被禁用。 |
+| `FD_CONTROL_UNIX_SOCKET` | `""` | 留空，或填写 Unix 套接字路径 | 仅用于基于 VpnService 的 Android 宿主。<br>设置后，客户端会在 connect/bind 之前把每个上游 UDP 套接字（解析器连接池、MTU 探测、健康检查、隧道 worker）的 fd 发送到此 Unix 套接字，以便宿主调用 `VpnService.protect(fd)`，让发往解析器的流量不进入隧道。<br>本地监听器（SOCKS5/TCP、SOCKS5 UDP 中继、本地 DNS）不会被发送。如果 protect 服务不可达或拒绝该 fd，套接字创建将失败。<br>桌面和服务器环境请留空。 |
 | `BASE_ENCODE_DATA` | `false` | `true/false` | 如果启用，载荷会在隧道传输前以基于安全字符集的格式编码。<br>这通常会降低载荷效率，但在严格的解析器环境中可能有所帮助。 |
 
 ### 3.4.5) 🗜️ 压缩
@@ -641,7 +662,27 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | `MTU_ADDED_SERVER_LOG_FORMAT` | `"Resolver {IP} ({DOMAIN}) added back at {TIME} (UP {UP_MTU}, DOWN {DOWN_MTU})"` | 字符串 | 当解析器被恢复时的日志/输出格式。 |
 | `MTU_REACTIVE_ADDED_SERVER_LOG_FORMAT` | `"Resolver {IP} ({DOMAIN}) added back at {TIME} after reactive recheck (UP {UP_MTU}, DOWN {DOWN_MTU})"` | 字符串 | 当解析器经后台健康检查被恢复时的日志/输出格式。 |
 
-### 3.4.7) 🧵 运行时工作线程、队列与计时器
+### 3.4.7) ⚡ 微突发吞吐量测试与速率资格审查
+
+| 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
+| :--- | :--- | :--- | :--- |
+| `MICRO_BURST_TEST_ENABLED` | `true` | `true/false` | 若启用，在 MTU 测试后运行流水线微突发测试，以检测限速（rate-limiting）并测量实际突发吞吐量。 |
+| `MICRO_BURST_PACKET_COUNT` | `6` | `2..32` | 突发测试期间发送给每个候选解析器的连续查询数量。 |
+| `MICRO_BURST_PARALLELISM` | `8` | `1..128` | 微突发测试的并发度。建议 Android/移动设备设为 `6-8`，桌面/服务器设为 `16-32`。 |
+| `MAX_ACTIVE_RESOLVERS` | `15` | `>=0` | 激活进主池的最高评分解析器最大数量（`0` = 不限）。其余解析器转入备用（standby）状态。 |
+| `MAX_BURST_LOSS_RATIO` | `0.20` | `0.0..1.0` | 突发测试中允许的最大丢包率（`0.20` = 20% 丢包），超出将被拒绝。 |
+| `MIN_BURST_THROUGHPUT_KBPS` | `0.0` | `>=0.0` | 可选的最低吞吐量截断阈值（KB/s，`0.0` 表示不设阈值）。 |
+| `RECHECK_BURST_TEST_ENABLED` | `true` | `true/false` | 若启用，后台健康检查在重新激活非活跃解析器前会进行微突发测试验证。 |
+| `RECHECK_BURST_PACKET_COUNT` | `4` | `2..32` | 后台健康重新检查时微突发测试发送的查询包数量。 |
+
+### 3.4.8) 📊 实时解析器性能监控与使用统计
+
+| 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
+| :--- | :--- | :--- | :--- |
+| `INTERACTIVE_STATS_ENABLED` | `false` | `true/false` | 启用从 stdin 读取统计热键。仅在前台有人值守的控制台中启用；对于系统服务、后台任务和管道输入请保持禁用。 |
+| `RUNTIME_STATS_INTERVAL_SECONDS` | `60.0` | `1.0..86400.0`（或 `0` = 禁用） | 隧道有流量流动时周期性输出性能统计表的时间间隔（秒）。<br>设为 `0` 可关闭周期性输出。<br>解析器池优化每 60 秒独立运行一次，并在池发生变化时保存排序后的解析器列表（如果启用了自动保存）。<br>当 `INTERACTIVE_STATS_ENABLED = true` 时，在终端按下 `'s'` + Enter（或 Enter）均可立即显示最新报表，不受计时器限制。 |
+
+### 3.4.9) 🧵 运行时工作线程、队列与计时器
 
 | 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
 | :--- | :--- | :--- | :--- |
@@ -659,7 +700,7 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | `SESSION_INIT_RETRY_MAX_SECONDS` | `60.0` | 若无效则使用回退值 | 会话初始化的最大重试延迟。 |
 | `SESSION_INIT_BUSY_RETRY_INTERVAL_SECONDS` | `60.0` | 若无效则使用回退值 | 当服务器明确以 `SESSION_BUSY` 响应时的重试延迟。 |
 
-### 3.4.8) 📡 Ping / 保活
+### 3.4.10) 📡 Ping / 保活
 
 | 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
 | :--- | :--- | :--- | :--- |
@@ -671,7 +712,7 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | `PING_COOL_THRESHOLD_SECONDS` | `20.0` | 正数 | 超过此阈值后会话被视为正在冷却。 |
 | `PING_COLD_THRESHOLD_SECONDS` | `30.0` | 正数 | 超过此阈值后会话被视为冷态（cold）。 |
 
-### 3.4.9) 🔄 ARQ 与数据包打包
+### 3.4.11) 🔄 ARQ 与数据包打包
 
 | 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
 | :--- | :--- | :--- | :--- |
@@ -692,7 +733,7 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | `ARQ_TERMINAL_DRAIN_TIMEOUT_SECONDS` | `120.0` | 代码中会钳制 | 流变为终结后，客户端等待队列清空的时长。 |
 | `ARQ_TERMINAL_ACK_WAIT_TIMEOUT_SECONDS` | `90.0` | 代码中会钳制 | 客户端等待最终终结 ACK 的时长。 |
 
-### 3.4.10) 🪵 日志
+### 3.4.12) 🪵 日志
 
 | 参数 | 示例值 | 允许的值 / 实际行为 | 完整说明 |
 | :--- | :--- | :--- | :--- |
@@ -720,11 +761,12 @@ Copy-Item client_resolvers.simple client_resolvers.txt
 | :--- | :--- | :--- | :--- |
 | `UDP_HOST` | `""` | 留空表示与地址族无关的通配地址，或填写不带方括号的 IP 字面量 | DNS 服务器绑定的地址。<br>默认空值让 Go 选择通用 UDP 通配地址。在支持 IPv4 映射 IPv6 的系统上，一个套接字可同时接收 IPv4 和 IPv6；否则 Go 会选择可用的地址族。当映射双栈套接字不可用时，显式通配地址 `0.0.0.0` 和 `::` 会保留各自的 IPv4 或 IPv6 地址族。指定具体地址会将监听器限制为该地址族。 |
 | `UDP_PORT` | `53` | `1..65535` | 服务器使用的 UDP 端口。<br>在大多数部署中应保持为 `53`，以便解析器能直接查询它。 |
+| `FALLBACK` | 未设置 | 留空/关闭，或 `HOST:PORT`；IPv6 地址使用方括号 | 可选的原始 UDP 代理，用于转发 DNS 监听器收到的非 DNS 数据报。路由按来源分别维护，只有结构完整的 DNS 数据报才会建立或重置 DNS 分类。未知来源的首个非 DNS 数据包会立即转发并固定使用 fallback；已归类为 DNS 的来源会在连续收到 16 个非 DNS 数据包后切换。来源仍归类为 DNS 时，每个保留在 DNS 路径上的数据包都会刷新 180 秒空闲计时器；DNS 包会重置连续非 DNS 计数，非 DNS 包会递增该计数。若空闲超过 180 秒，下一个非 DNS 包会按新来源处理并立即转发。活动 fallback 会话在双向均无流量 180 秒后也会过期。Fallback 模式使用单个入站读取器来保持顺序，并使用完整的 65,535 字节缓冲区；启动时会拒绝解析回该监听器自身的目标地址。会话数量没有硬上限，因此不可信或伪造的流量可能消耗文件描述符和 CPU；在公网监听器上请使用网络过滤或速率限制。 |
 | `UDP_READERS` | `4` | 若 `<=0` 则使用自动默认值 | 直接从 UDP 套接字读取的 goroutine 数量。<br>较大的数值在非常繁忙的服务器上可能有帮助，但超过某个点后只会增加上下文切换。 |
 | `DNS_REQUEST_WORKERS` | `8` | 若 `<=0` 则使用自动默认值 | 从前门队列中取出请求并将其传入会话/解码层的工作线程数量。 |
 | `MAX_CONCURRENT_REQUESTS` | `16384` | 若 `<=0` 则使用回退值 | 入站请求队列的容量。<br>如果此队列填满，数据包会被丢弃，服务器会发出受限速的过载日志。 |
 | `SOCKET_BUFFER_SIZE` | `4194304` | 若 `<=0` 则使用回退值 | 为 UDP 监听器请求的操作系统套接字缓冲区大小。<br>这对入站流量的大量突发很重要。 |
-| `MAX_PACKET_SIZE` | `65535` | 若 `<=0` 则使用回退值 | 数据包池分配的最大数据包缓冲区大小。 |
+| `MAX_PACKET_SIZE` | `65535` | 若 `<=0` 则使用回退值；启用 `FALLBACK` 时至少为 `65535` | 数据包池分配的最大数据包缓冲区大小。Fallback 会强制使用完整大小的 UDP 接收缓冲区，避免原始数据报被截断。 |
 | `DROP_LOG_INTERVAL_SECONDS` | `2.0` | 若 `<=0` 则使用回退值 | 重复的过载/丢包日志之间的最小间隔，以避免在压力下产生日志刷屏。 |
 
 ### 3.5.3) 🧠 延迟会话运行时

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	DnsParser "masterdnsvpn-go/internal/dnsparser"
 	"masterdnsvpn-go/internal/logger"
 )
 
@@ -29,7 +30,7 @@ func (s *Server) configureSocketBuffers(conn *net.UDPConn) {
 	}
 }
 
-func (s *Server) openUDPListeners() ([]*net.UDPConn, error) {
+func (s *Server) openUDPListeners(readerCount int) ([]*net.UDPConn, error) {
 	var ip net.IP
 	if s.cfg.UDPHost != "" {
 		ip = net.ParseIP(s.cfg.UDPHost)
@@ -41,7 +42,7 @@ func (s *Server) openUDPListeners() ([]*net.UDPConn, error) {
 		IP:   ip,
 		Port: s.cfg.UDPPort,
 	}
-	desired := s.cfg.EffectiveUDPReaders()
+	desired := readerCount
 	if desired < 1 {
 		desired = 1
 	}
@@ -83,12 +84,11 @@ func (s *Server) startDNSWorkers(ctx context.Context, conn *net.UDPConn, reqCh <
 	}
 }
 
-func (s *Server) startReaders(ctx context.Context, conns []*net.UDPConn, reqCh chan<- *request, readErrCh chan<- error, readerWG *sync.WaitGroup) {
+func (s *Server) startReaders(ctx context.Context, conns []*net.UDPConn, readerCount int, reqCh chan<- *request, readErrCh chan<- error, readerWG *sync.WaitGroup) {
 	if len(conns) == 0 {
 		return
 	}
 
-	readerCount := s.cfg.EffectiveUDPReaders()
 	if readerCount < 1 {
 		readerCount = 1
 	}
@@ -195,27 +195,90 @@ func (s *Server) putRequest(req *request) {
 }
 
 func (s *Server) readLoop(ctx context.Context, conn *net.UDPConn, reqCh chan<- *request, readerID int) error {
+	if fallback := s.fallback; fallback != nil {
+		return s.readLoopWithFallback(ctx, conn, reqCh, readerID, fallback)
+	}
 	for {
 		req := s.getRequest()
 		n, addr, err := conn.ReadFromUDPAddrPort(req.buf)
 		if err != nil {
 			s.putRequest(req)
-
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-
-			s.log.Debugf(
-				"\U0001F4A5 <yellow>UDP Read Error, Reader: <cyan>%d</cyan>, Error: <cyan>%v</cyan></yellow>",
-				readerID,
-				err,
-			)
-			return err
+			return s.readLoopError(ctx, readerID, err)
 		}
 
 		// A full queue drops rather than waits. Shutdown closes the socket,
 		// which ends the read above.
 		req.size, req.addr, req.conn = n, addr, conn
+		select {
+		case reqCh <- req:
+		default:
+			s.putRequest(req)
+			s.onDrop(addr, len(reqCh), cap(reqCh))
+		}
+	}
+}
+
+func (s *Server) readLoopError(ctx context.Context, readerID int, err error) error {
+	if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+
+	s.log.Debugf(
+		"\U0001F4A5 <yellow>UDP Read Error, Reader: <cyan>%d</cyan>, Error: <cyan>%v</cyan></yellow>",
+		readerID,
+		err,
+	)
+	return err
+}
+
+// readLoopWithFallback is the reader when FALLBACK is set: non-DNS datagrams,
+// and every datagram of a source the fallback has taken over, go to the
+// fallback target; DNS queries are queued as usual.
+//
+// The datagram is read into one buffer as large as any UDP datagram, so the
+// fallback forwards it whole, and a DNS query is then copied into a pooled
+// request. Pooled requests keep their small buffers: at 64KB each, a full
+// request queue would pin a gigabyte. Fallback runs one reader, so one large
+// buffer serves it.
+func (s *Server) readLoopWithFallback(ctx context.Context, conn *net.UDPConn, reqCh chan<- *request, readerID int, fallback *udpFallbackManager) error {
+	buffer := make([]byte, udpFallbackMaxUDPPacketSize)
+	for {
+		n, addr, err := conn.ReadFromUDPAddrPort(buffer)
+		if err != nil {
+			return s.readLoopError(ctx, readerID, err)
+		}
+
+		packet := buffer[:n]
+		peer := net.UDPAddrFromAddrPort(addr)
+		if fallback.ForwardIfActive(packet, peer, conn) {
+			continue
+		}
+		parsed, parseErr, ok := s.safeParseDNSDatagram(packet)
+		if !ok {
+			continue
+		}
+		if parseErr != nil {
+			fallback.RouteNonDNS(packet, peer, conn)
+			continue
+		}
+		routeDNS, epoch := fallback.RouteDNS(packet, peer, conn)
+		if !routeDNS || parsed.Header.QR != 0 {
+			continue
+		}
+
+		req := s.getRequest()
+		if n > len(req.buf) {
+			// Larger than any query the server answers; the plain reader
+			// would have truncated it and failed to parse it.
+			s.putRequest(req)
+			continue
+		}
+		copy(req.buf, packet)
+		req.size, req.addr, req.conn = n, addr, conn
+		// The parsed packet holds no slice of buffer (names are strings), so
+		// it stays valid after the next read reuses buffer.
+		req.parsed, req.parseErr, req.hasParsedDNS = parsed, parseErr, true
+		req.fallbackEpoch, req.fallbackPeer = epoch, peer
 		select {
 		case reqCh <- req:
 		default:
@@ -251,7 +314,13 @@ func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan 
 			// A TCP writer queues the response and needs its own copy.
 			responseBuf = udpResponse[:0]
 		}
-		response := s.safeHandlePacket(responseBuf, req.buf[:req.size], clientAddr{addr: req.addr.Addr()})
+		var response []byte
+		from := clientAddr{addr: req.addr.Addr()}
+		if req.hasParsedDNS {
+			response = s.safeHandleParsedPacket(responseBuf, req.buf[:req.size], req.parsed, req.parseErr, from)
+		} else {
+			response = s.safeHandlePacket(responseBuf, req.buf[:req.size], from)
+		}
 		if req.reply != nil {
 			req.reply(response)
 		} else if len(response) != 0 {
@@ -259,7 +328,13 @@ func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan 
 			if req.conn != nil {
 				writeConn = req.conn
 			}
-			if _, err := writeConn.WriteToUDPAddrPort(response, req.addr); err != nil {
+			var err error
+			if req.fallbackEpoch != nil {
+				err = req.fallbackEpoch.writeIfActive(writeConn, response, req.fallbackPeer)
+			} else {
+				_, err = writeConn.WriteToUDPAddrPort(response, req.addr)
+			}
+			if err != nil {
 				s.log.Debugf(
 					"\U0001F4A5 <yellow>UDP Write Error, Worker: <cyan>%d</cyan>, Remote: <cyan>%v</cyan>, Error: <cyan>%v</cyan></yellow>",
 					workerID,
@@ -287,6 +362,38 @@ func (s *Server) safeHandlePacket(responseBuf, packet []byte, from clientAddr) (
 	}()
 
 	return s.handlePacketFrom(responseBuf, packet, from)
+}
+
+func (s *Server) safeParseDNSDatagram(packet []byte) (parsed DnsParser.LitePacket, parseErr error, ok bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if s.log != nil {
+				s.log.Errorf(
+					"\U0001F4A5 <red>Packet Parser Panic Recovered, <yellow>%v</yellow></red>",
+					recovered,
+				)
+			}
+		}
+	}()
+
+	parsed, parseErr = DnsParser.ParseDNSDatagramLite(packet)
+	return parsed, parseErr, true
+}
+
+func (s *Server) safeHandleParsedPacket(responseBuf, packet []byte, parsed DnsParser.LitePacket, parseErr error, from clientAddr) (response []byte) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if s.log != nil {
+				s.log.Errorf(
+					"\U0001F4A5 <red>Packet Handler Panic Recovered, <yellow>%v</yellow></red>",
+					recovered,
+				)
+			}
+			response = nil
+		}
+	}()
+
+	return s.handleParsedPacket(responseBuf, packet, parsed, parseErr, from)
 }
 
 func (s *Server) onDrop(addr netip.AddrPort, queueLen int, queueCap int) {

@@ -30,6 +30,7 @@ type ServerConfig struct {
 	ProtocolType                      string   `toml:"PROTOCOL_TYPE"`
 	UDPHost                           string   `toml:"UDP_HOST"`
 	UDPPort                           int      `toml:"UDP_PORT"`
+	FallbackAddress                   string   `toml:"FALLBACK"`
 	UDPReaders                        int      `toml:"UDP_READERS"`
 	TCPEnabled                        bool     `toml:"TCP_ENABLED"`
 	TCPMaxConnections                 int      `toml:"TCP_MAX_CONNECTIONS"`
@@ -128,6 +129,7 @@ func defaultServerConfig() ServerConfig {
 		ProtocolType:                      "SOCKS5",
 		UDPHost:                           "",
 		UDPPort:                           53,
+		FallbackAddress:                   "",
 		UDPReaders:                        8,
 		TCPEnabled:                        true,
 		TCPMaxConnections:                 512,
@@ -318,6 +320,31 @@ func finalizeServerConfig(cfg ServerConfig) (ServerConfig, error) {
 
 	if cfg.UDPPort <= 0 || cfg.UDPPort > 65535 {
 		return cfg, fmt.Errorf("invalid UDP_PORT: %d", cfg.UDPPort)
+	}
+
+	cfg.FallbackAddress = strings.TrimSpace(cfg.FallbackAddress)
+	if cfg.FallbackAddress != "" {
+		host, portText, err := net.SplitHostPort(cfg.FallbackAddress)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid FALLBACK address %q: expected HOST:PORT: %w", cfg.FallbackAddress, err)
+		}
+		if host == "" || host != strings.TrimSpace(host) {
+			return cfg, fmt.Errorf("invalid FALLBACK address %q: host must be nonempty", cfg.FallbackAddress)
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+			return cfg, fmt.Errorf("invalid FALLBACK address %q: target must not be an unspecified address", cfg.FallbackAddress)
+		}
+		portIsNumeric := portText != ""
+		for _, char := range portText {
+			if char < '0' || char > '9' {
+				portIsNumeric = false
+				break
+			}
+		}
+		port, err := strconv.Atoi(portText)
+		if !portIsNumeric || err != nil || port < 1 || port > 65535 {
+			return cfg, fmt.Errorf("invalid FALLBACK address %q: port must be between 1 and 65535", cfg.FallbackAddress)
+		}
 	}
 
 	if cfg.UDPReaders <= 0 {

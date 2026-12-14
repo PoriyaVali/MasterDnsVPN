@@ -7,11 +7,9 @@ Este sistema está diseñado en torno a la compatibilidad con muchos comportamie
 
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/masterking32/MasterDnsVPN)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/5c7b2ce0-0af6-4648-8ded-fd1e847096cd.svg)](https://oosmetrics.com/achievement/5c7b2ce0-0af6-4648-8ded-fd1e847096cd)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/355e590f-9b4a-4015-bb8c-a7f27b721711.svg)](https://oosmetrics.com/achievement/355e590f-9b4a-4015-bb8c-a7f27b721711)
-[![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/4b98a42e-bf63-4f55-a382-0f10359a5e20.svg)](https://oosmetrics.com/achievement/4b98a42e-bf63-4f55-a382-0f10359a5e20)
 
-<a href="https://trendshift.io/repositories/23688" target="_blank"><img src="https://trendshift.io/api/badge/repositories/23688" alt="masterking32%2FMasterDnsVPN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/23688" target="_blank"><img src="https://trendshift.io/api/badge/repositories/23688" alt="masterking32%2FMasterDnsVPN | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/daily?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/weekly?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a> <a href="https://trendshift.io/repositories/23688?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-23688" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/23688/monthly?language=Go" alt="masterking32%2FMasterDnsVPN | Trendshift" width="250" height="55"/></a>
+<a href="https://sourceforge.net/projects/masterdnsvpn/" target="_blank" rel="noopener noreferrer"><img src="https://a.fsdn.com/con/app/syndication/badge_img_direct/oss-rising-star/oss-rising-star/?variant_id=sf" alt="MasterDnsVPN | SourceForge" width="55" height="55"/></a>
 
 ### 📊 MasterDnsVPN Comparado con Proyectos Similares
 
@@ -290,6 +288,8 @@ Automáticamente:
 * linux/arm64/v8
 * linux/mips64le
 
+La imagen incluye el servidor y su plantilla de configuración para las cinco arquitecturas. El primer inicio no necesita descargar archivos; se reutilizan la configuración y las claves existentes en `/data`. El entorno mínimo no incluye shell ni gestor de paquetes.
+
 ---
 
 #### Sección 2.2.3: 🚀 Inicio rápido
@@ -494,19 +494,23 @@ En Windows:
 
 #### Parámetros de línea de comandos
 
-Ambos binarios admiten estos argumentos:
+El cliente y el servidor admiten las siguientes opciones por línea de comandos (todas las opciones de `client_config.toml` también se pueden sobrescribir mediante flags CLI):
 
-| Parámetro | Descripción |
-| :--- | :--- |
-| `-config` | Ruta al archivo de configuración |
-| `-log` | Ruta opcional a un archivo de registro |
-| `-version` | Imprime la versión y sale |
+| Parámetro | Alias | Destino | Descripción |
+| :--- | :--- | :--- | :--- |
+| `-config` | `-c` | Ambos | Ruta al archivo de configuración (predeterminado: `client_config.toml` / `server_config.toml`) |
+| `-resolvers` | `-r` | Cliente | Ruta al archivo de resolutores personalizado (predeterminado: `client_resolvers.txt`) |
+| `-domains` | `-d` | Cliente | Sobrescribir dominios de túnel separados por comas |
+| `-encryption-key` | `-k` | Cliente | Sobrescribir clave de cifrado |
+| `-log` | `-l` | Ambos | Ruta opcional a un archivo de registro |
+| `-version` | `-v` | Ambos | Imprime la versión y sale |
+| `-help` | `-h` | Ambos | Muestra la ayuda y todas las opciones de línea de comandos disponibles |
 
 Ejemplo:
 
 ```bash
 ./masterdnsvpn-server -config server_config.toml -log server.log
-./masterdnsvpn-client -config client_config.toml -log client.log
+./masterdnsvpn-client -config client_config.toml -resolvers my_resolvers.txt -log client.log
 ```
 
 ---
@@ -526,19 +530,34 @@ Ejemplo:
 
 Formatos aceptados en `client_resolvers.txt`:
 
-- `IP`
-- `IP:PORT`
-- `CIDR`
-- `CIDR:PORT`
+- `IP` (IPv4 o IPv6 sin corchetes)
+- `IP:PORT` (IPv4 o `[IPv6]:PORT`)
+- `CIDR` (p. ej. `192.168.1.0/24`)
+- `CIDR:PORT` (p. ej. `192.168.1.0/24:5300`)
+- Comentarios (líneas que comienzan con `#`)
 
 Ejemplo:
 
 ```text
+# >>> MASTERDNSVPN AUTO-RANKED BEST RESOLVERS (Do not edit this block) <<<
+# Last updated: 2026-08-17 18:00:00
+1.1.1.1
+8.8.8.8:53
+192.168.10.5:5300
+# <<< END MASTERDNSVPN AUTO-RANKED BEST RESOLVERS >>>
+
+# --- Mis resolutores y subredes personalizados ---
+# Cloudflare DNS
+1.1.1.1
+
+# Google DNS
 8.8.8.8
-1.1.1.1:53
-9.9.9.0/24
-208.67.222.0/24:5353
+
+# Subred ISP Local
+192.168.10.0/24:5300
 ```
+
+> 💡 **Inicio rápido inteligente (Smart Warm-Start):** El cliente conserva el orden exacto de las líneas de `client_resolvers.txt`. Cuando `AUTO_SAVE_RANKED_RESOLVERS = true` está habilitado, el cliente rastrea y guarda automáticamente los resolutores más rápidos verificados en el encabezado gestionado. Todos los comentarios, formatos y subredes personalizados debajo del bloque permanecen intactos. FastStart prioriza estas entradas superiores en los siguientes inicios, reduciendo el tiempo de conexión inicial.
 
 ---
 
@@ -574,7 +593,7 @@ Estos ajustes son críticos en el servidor:
 | `PROTOCOL_TYPE` | `"SOCKS5"` | `"SOCKS5"` o `"TCP"` | Elige el modo de servicio local que expone el cliente.<br>`SOCKS5` es el modo por defecto y recomendado para uso normal.<br>`TCP` es útil cuando quieres reenviar tráfico a un único destino remoto fijo en lugar de ofrecer un proxy SOCKS a las aplicaciones. |
 | `DOMAINS` | `["v.example.com"]` | Lista de cadenas no vacía | Estos son los dominios del túnel usados para construir las solicitudes DNS.<br>Cada dominio aquí debe pertenecer al mismo túnel que configuraste en el servidor.<br>Si esta lista es incorrecta, el cliente puede construir consultas DNS válidas que el servidor simplemente ignorará. |
 | `DATA_ENCRYPTION_METHOD` | `1` | `0..5` | Debe coincidir con el servidor.<br>`0=None`, `1=XOR`, `2=ChaCha20`, `3=AES-128-GCM`, `4=AES-192-GCM`, `5=AES-256-GCM`.<br>XOR es ligero pero más débil. Los modos AEAD son más fuertes pero tienen más sobrecarga. |
-| `ENCRYPTION_KEY` | `""` | Cadena | Secreto compartido usado por el códec del cliente.<br>Debe ser exactamente igual que la clave de cifrado del lado del servidor.<br>Si la clave es incorrecta, los paquetes pueden interpretarse como basura y el túnel no funcionará. |
+| `ENCRYPTION_KEY` | `""` | Cadena | Secreto compartido usado por el códec del cliente.<br>Debe ser exactamente igual que la clave de cifrado del lado del servidor.<br>Si la clave es incorrecta, los paquetes pueden interpretarse como basura y el túnel no funcionará.<br>No es obligatoria cuando `DATA_ENCRYPTION_METHOD` es `0`. |
 
 ### 3.4.2) 🧦 Proxy Local
 
@@ -604,14 +623,16 @@ Estos ajustes son críticos en el servidor:
 
 | Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
 | :--- | :--- | :--- | :--- |
-| `RESOLVER_BALANCING_STRATEGY` | `2` | `0..8` | Elige cómo se seleccionan los resolutores.<br>`0/2` = Round Robin, `1` = Aleatorio, `3` = Menor pérdida, `4` = Menor latencia, `5` = Puntuación híbrida, `6` = Pérdida y luego latencia, `7` = Menor pérdida superior aleatorio, `8` = Menor pérdida superior Round Robin.<br>El modo híbrido usa una puntuación combinada ponderada. El modo de pérdida y luego latencia primero preselecciona por pérdida, luego prefiere menor latencia dentro de ese nivel y rota entre los candidatos principales casi iguales. El modo superior aleatorio elige al azar entre el mejor nivel de pérdida para que la carga no se quede en un solo resolutor. El modo superior Round Robin recorre el mismo nivel superior de pérdida con rotación determinista. |
+| `RESOLVER_BALANCING_STRATEGY` | `9` | `0..9` | Elige cómo se seleccionan los resolutores.<br>`0/2` = Round Robin, `1` = Aleatorio, `3` = Menor pérdida, `4` = Menor latencia, `5` = Puntuación híbrida, `6` = Pérdida y luego latencia, `7` = Menor pérdida superior aleatorio, `8` = Menor pérdida superior Round Robin, `9` = Puntuación común (Por defecto).<br>El modo predeterminado (9) enruta según la puntuación de evaluación compuesta común compartida con el diagnóstico y el pool. |
 | `PACKET_DUPLICATION_COUNT` | `2` | se limita al rango válido en el código | Número de duplicaciones de paquetes salientes normales.<br>Valores más altos aumentan el coste de tráfico pero mejoran la supervivencia en enlaces débiles. |
 | `SETUP_PACKET_DUPLICATION_COUNT` | `2` | se limita al rango válido en el código | Similar a `PACKET_DUPLICATION_COUNT`, pero usado para paquetes sensibles a la configuración, como la creación de streams y otros eventos de control críticos. |
 | `STREAM_RESOLVER_FAILOVER_RESEND_THRESHOLD` | `2` | Si es `<1`, se aplica el valor de reserva | Si un stream acumula presión de reenvío repetida sobre el mismo resolutor preferido, el cliente puede hacer failover de ese stream a otro resolutor.<br>Este umbral controla la rapidez con que ocurre. |
 | `STREAM_RESOLVER_FAILOVER_COOLDOWN` | `2.5` | Si es `<=0`, se aplica el valor de reserva | Retardo mínimo entre dos failovers para el mismo stream.<br>Esto evita una oscilación inestable entre resolutores. |
-| `RECHECK_INACTIVE_SERVERS_ENABLED` | `true` | `true/false` | Activa las revisiones en segundo plano de los resolutores actualmente desactivados o no saludables.<br>Si se desactiva, una vez que un resolutor queda inutilizable, permanecerá desactivado hasta el reinicio o la reconstrucción manual. |
+| `RECHECK_INACTIVE_SERVERS_ENABLED` | `true` | `true/false` | Activa las revisiones en segundo plano de los resolutores actualmente desactivados o no saludables.<br>También activa **FastStart**: el cliente se conecta inmediatamente tras validar `RX_TX_WORKERS` resolutores y descubre el resto en segundo plano.<br>Si se desactiva, una vez que un resolutor queda inutilizable, permanecerá desactivado hasta el reinicio. |
+| `AUTO_SAVE_RANKED_RESOLVERS` | `true` | `true/false` | Guarda automáticamente los mejores resolutores clasificados en el encabezado gestionado de `client_resolvers.txt`.<br>En el siguiente inicio, FastStart utiliza inmediatamente estos resolutores probados más rápidos sin tener que escanear toda la lista desde cero.<br>Preserva todos los comentarios y subredes personalizados debajo del bloque. |
 | `AUTO_DISABLE_TIMEOUT_SERVERS` | `true` | `true/false` | Activa la desactivación automática de resolutores que siguen agotando el tiempo de espera y no muestran actividad exitosa. |
 | `AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS` | `30.0` | Si es `<=0`, se aplica el valor de reserva | Ventana de tiempo usada para decidir si un resolutor solo presenta timeouts.<br>Si todas las observaciones en esta ventana son timeouts, puede desactivarse. |
+| `FD_CONTROL_UNIX_SOCKET` | `""` | Vacío, o la ruta de un socket Unix | Solo para hosts Android con VpnService.<br>Si se define, el cliente envía el fd de cada socket UDP de salida (pool de resolutores, sondas MTU, comprobaciones de salud, workers del túnel) a este socket Unix antes de connect/bind, para que el host pueda llamar a `VpnService.protect(fd)` y mantener el tráfico hacia los resolutores fuera del túnel.<br>Los listeners locales (SOCKS5/TCP, relay UDP de SOCKS5, DNS local) nunca se envían. Si el servidor de protección no responde o rechaza el fd, la creación del socket falla.<br>Déjalo vacío en equipos de escritorio y servidores. |
 | `BASE_ENCODE_DATA` | `false` | `true/false` | Si está activado, las cargas útiles se codifican en un formato base-safe antes de tunelizarlas.<br>Esto suele reducir la eficiencia de la carga útil, pero puede ayudar en entornos de resolutores estrictos. |
 
 ### 3.4.5) 🗜️ Compresión
@@ -641,7 +662,27 @@ Estos ajustes son críticos en el servidor:
 | `MTU_ADDED_SERVER_LOG_FORMAT` | `"Resolver {IP} ({DOMAIN}) added back at {TIME} (UP {UP_MTU}, DOWN {DOWN_MTU})"` | cadena | Formato de registro/salida cuando un resolutor se restaura. |
 | `MTU_REACTIVE_ADDED_SERVER_LOG_FORMAT` | `"Resolver {IP} ({DOMAIN}) added back at {TIME} after reactive recheck (UP {UP_MTU}, DOWN {DOWN_MTU})"` | cadena | Formato de registro/salida cuando un resolutor se restaura mediante las comprobaciones de salud en segundo plano. |
 
-### 3.4.7) 🧵 Workers, Colas y Temporizadores de Runtime
+### 3.4.7) ⚡ Pruebas de Rendimiento Micro-Burst y Calificación de Velocidad
+
+| Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
+| :--- | :--- | :--- | :--- |
+| `MICRO_BURST_TEST_ENABLED` | `true` | `true/false` | Si está activado, ejecuta la prueba de ráfaga tras el MTU para medir el rendimiento en ráfaga y detectar limitaciones de velocidad (rate-limits). |
+| `MICRO_BURST_PACKET_COUNT` | `6` | `2..32` | Número de consultas en ráfaga enviadas a cada resolutor candidato durante la prueba. |
+| `MICRO_BURST_PARALLELISM` | `8` | `1..128` | Concurrencia de la prueba de ráfaga. Recomendado `6-8` para móviles/Android, `16-32` para ordenadores de sobremesa o servidores. |
+| `MAX_ACTIVE_RESOLVERS` | `15` | `>=0` | Número máximo de resolutores con mayor puntuación activados en el grupo principal (`0` = sin límite). Los demás quedan en reserva (standby). |
+| `MAX_BURST_LOSS_RATIO` | `0.20` | `0.0..1.0` | Proporción máxima de pérdida tolerada durante la prueba de ráfaga antes de descartar el resolutor (`0.20` = 20% de pérdida). |
+| `MIN_BURST_THROUGHPUT_KBPS` | `0.0` | `>=0.0` | Límite mínimo de rendimiento opcional en KB/s (`0.0` desactiva el límite). |
+| `RECHECK_BURST_TEST_ENABLED` | `true` | `true/false` | Si está activado, las revisiones en segundo plano prueban los resolutores inactivos con una micro-ráfaga antes de reactivarlos. |
+| `RECHECK_BURST_PACKET_COUNT` | `4` | `2..32` | Número de consultas enviadas durante la comprobación de salud en segundo plano. |
+
+### 3.4.8) 📊 Monitorización del Rendimiento de Resolutores en Tiempo Real
+
+| Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
+| :--- | :--- | :--- | :--- |
+| `INTERACTIVE_STATS_ENABLED` | `false` | `true/false` | Activa la lectura de stdin para las teclas de estadísticas. Actívelo solo en una consola atendida en primer plano; déjelo desactivado para servicios, tareas en segundo plano y entradas canalizadas. |
+| `RUNTIME_STATS_INTERVAL_SECONDS` | `60.0` | `1.0..86400.0` (o `0` = desactivado) | Intervalo en segundos de registro de la tabla de rendimiento en consola cuando hay tráfico.<br>`0` desactiva el registro periódico.<br>La optimización del pool de resolutores se ejecuta independientemente cada 60 segundos y guarda los resolutores clasificados si cambia el pool (si el guardado automático está activo).<br>Si `INTERACTIVE_STATS_ENABLED = true`, pulsar `'s'` + Enter (o Enter) muestra la tabla instantáneamente sin importar el temporizador. |
+
+### 3.4.9) 🧵 Workers, Colas y Temporizadores de Runtime
 
 | Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
 | :--- | :--- | :--- | :--- |
@@ -659,7 +700,7 @@ Estos ajustes son críticos en el servidor:
 | `SESSION_INIT_RETRY_MAX_SECONDS` | `60.0` | si no es válido, se aplica el valor de reserva | Retardo máximo de reintento para la inicialización de sesión. |
 | `SESSION_INIT_BUSY_RETRY_INTERVAL_SECONDS` | `60.0` | si no es válido, se aplica el valor de reserva | Retardo de reintento cuando el servidor responde explícitamente con `SESSION_BUSY`. |
 
-### 3.4.8) 📡 Ping / Keepalive
+### 3.4.10) 📡 Ping / Keepalive
 
 | Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
 | :--- | :--- | :--- | :--- |
@@ -671,7 +712,7 @@ Estos ajustes son críticos en el servidor:
 | `PING_COOL_THRESHOLD_SECONDS` | `20.0` | número positivo | Umbral tras el cual la sesión se trata como en enfriamiento. |
 | `PING_COLD_THRESHOLD_SECONDS` | `30.0` | número positivo | Umbral tras el cual la sesión se trata como fría. |
 
-### 3.4.9) 🔄 ARQ y Empaquetado de Paquetes
+### 3.4.11) 🔄 ARQ y Empaquetado de Paquetes
 
 | Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
 | :--- | :--- | :--- | :--- |
@@ -692,7 +733,7 @@ Estos ajustes son críticos en el servidor:
 | `ARQ_TERMINAL_DRAIN_TIMEOUT_SECONDS` | `120.0` | limitado en el código | Tras volverse terminal un stream, cuánto tiempo espera el cliente al vaciado de la cola. |
 | `ARQ_TERMINAL_ACK_WAIT_TIMEOUT_SECONDS` | `90.0` | limitado en el código | Cuánto tiempo espera el cliente el ACK terminal final. |
 
-### 3.4.10) 🪵 Registro
+### 3.4.12) 🪵 Registro
 
 | Parámetro | Valor de ejemplo | Valores permitidos / Comportamiento real | Explicación completa |
 | :--- | :--- | :--- | :--- |
@@ -720,11 +761,12 @@ Estos ajustes son críticos en el servidor:
 | :--- | :--- | :--- | :--- |
 | `UDP_HOST` | `""` | vacío para el comodín independiente de la familia, o un literal IP sin corchetes | Dirección donde se vincula el servidor DNS.<br>El valor vacío predeterminado permite que Go elija un comodín UDP genérico. Acepta IPv4 e IPv6 mediante un solo socket donde se admite IPv6 con mapeo de IPv4; de lo contrario, Go selecciona una familia disponible. Los comodines explícitos `0.0.0.0` y `::` conservan su familia IPv4 o IPv6 cuando no hay sockets de doble pila mapeados. Una dirección concreta limita el listener a esa familia. |
 | `UDP_PORT` | `53` | `1..65535` | Puerto UDP usado por el servidor.<br>En la mayoría de los despliegues debe permanecer en `53` para que los resolutores puedan consultarlo directamente. |
+| `FALLBACK` | omitido | vacío/desactivado, o `HOST:PORT`; IPv6 entre corchetes | Proxy UDP sin procesar opcional para datagramas no DNS recibidos por el listener DNS. El enrutamiento se mantiene por origen y solo un datagrama DNS estructuralmente completo establece o reinicia la clasificación DNS. Un origen no DNS desconocido se reenvía de inmediato y queda asociado al fallback, mientras que un origen clasificado como DNS cambia después de 16 paquetes no DNS consecutivos. Mientras el origen siga clasificado como DNS, cada paquete retenido en la ruta DNS actualiza su temporizador de inactividad de 180 segundos; un paquete DNS reinicia la racha no DNS y uno no DNS la incrementa. Tras una pausa superior a 180 segundos, el siguiente paquete no DNS se trata como procedente de un origen nuevo y se reenvía de inmediato. Las sesiones fallback activas también vencen tras 180 segundos sin tráfico en ninguna dirección. El modo fallback usa un único lector de entrada para conservar el orden y un búfer completo de 65.535 bytes; el inicio rechaza un destino que resuelva al propio listener. Las sesiones no tienen un límite estricto, por lo que el tráfico no confiable o falsificado puede consumir descriptores de archivo y CPU; use filtrado de red o limitación de tasa en listeners públicos. |
 | `UDP_READERS` | `4` | valor automático por defecto si es `<=0` | Número de goroutines que leen directamente del socket UDP.<br>Un número mayor puede ayudar en servidores muy concurridos, pero a partir de cierto punto solo aumenta el cambio de contexto. |
 | `DNS_REQUEST_WORKERS` | `8` | valor automático por defecto si es `<=0` | Número de workers que toman solicitudes de la cola de entrada y las pasan a la capa de sesión/decodificación. |
 | `MAX_CONCURRENT_REQUESTS` | `16384` | valor de reserva si es `<=0` | Capacidad de la cola de solicitudes entrantes.<br>Si esta cola se llena, los paquetes se descartan y el servidor emite registros de sobrecarga limitados por tasa. |
 | `SOCKET_BUFFER_SIZE` | `4194304` | valor de reserva si es `<=0` | Tamaño de búfer de socket del sistema operativo solicitado para el escuchador UDP.<br>Esto importa para las ráfagas intensas de tráfico entrante. |
-| `MAX_PACKET_SIZE` | `65535` | valor de reserva si es `<=0` | Tamaño del búfer de paquete más grande que asigna el pool de paquetes. |
+| `MAX_PACKET_SIZE` | `65535` | valor de reserva si es `<=0`; al menos `65535` con `FALLBACK` | Tamaño del búfer de paquete más grande que asigna el pool de paquetes. Fallback fuerza un búfer UDP de tamaño completo para no truncar datagramas sin procesar. |
 | `DROP_LOG_INTERVAL_SECONDS` | `2.0` | valor de reserva si es `<=0` | Intervalo mínimo entre registros repetidos de sobrecarga/descarte, para evitar el spam de registros bajo presión. |
 
 ### 3.5.3) 🧠 Runtime de Sesión Diferida

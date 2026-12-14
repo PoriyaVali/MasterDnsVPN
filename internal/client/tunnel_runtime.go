@@ -121,7 +121,7 @@ func (c *Client) exchangeUDPQueryWithConn(conn *net.UDPConn, packet []byte, time
 }
 
 func (c *Client) sendOneWayDNSQuery(resolver Connection, packet []byte, deadline time.Time) error {
-	udpConn, err := c.getUDPConn(resolver.ResolverLabel)
+	udpConn, err := c.getUDPConn(context.Background(), resolver.ResolverLabel)
 	if err != nil {
 		return err
 	}
@@ -142,18 +142,25 @@ func (c *Client) sendOneWayDNSQuery(resolver Connection, packet []byte, deadline
 
 // getUDPConn retrieves a UDP connection from the pool for the specified resolver.
 // If no connection is available in the pool, it dials a new one.
-func (c *Client) getUDPConn(resolverLabel string) (*net.UDPConn, error) {
-	return c.getUDPConnWithPoolSize(resolverLabel, 0)
+func (c *Client) getUDPConn(ctx context.Context, resolverLabel string) (*net.UDPConn, error) {
+	return c.getUDPConnWithPoolSize(ctx, resolverLabel, 0)
 }
 
 // Init racers use a captured capacity instead of rereading session policy.
-func (c *Client) getUDPConnWithPoolSize(resolverLabel string, poolSize int) (*net.UDPConn, error) {
+func (c *Client) getUDPConnWithPoolSize(ctx context.Context, resolverLabel string, poolSize int) (*net.UDPConn, error) {
+	if poolSize <= 0 {
+		// The session init's client policy sync rewrites c.cfg under
+		// initStateMu and closes these pools. Read the size under initStateMu,
+		// before taking resolverConnsMu: the sync takes resolverConnsMu while
+		// it holds initStateMu.
+		c.initStateMu.Lock()
+		poolSize = c.cfg.EffectiveResolverUDPConnectionPoolSize()
+		c.initStateMu.Unlock()
+	}
+
 	c.resolverConnsMu.Lock()
 	pool, ok := c.resolverConns[resolverLabel]
 	if !ok {
-		if poolSize <= 0 {
-			poolSize = c.cfg.EffectiveResolverUDPConnectionPoolSize()
-		}
 		pool = make(chan pooledUDPConn, poolSize)
 		c.resolverConns[resolverLabel] = pool
 	}
@@ -169,7 +176,7 @@ func (c *Client) getUDPConnWithPoolSize(resolverLabel string, poolSize int) (*ne
 			}
 			return pc.conn, nil
 		default:
-			return dialUDPResolver(resolverLabel)
+			return c.dialUDPResolver(ctx, resolverLabel)
 		}
 	}
 }
@@ -260,8 +267,9 @@ func currentProtectPath() string {
 	return ""
 }
 
-// dialUDPResolver resolves the resolver address and establishes a new UDP connection.
-func dialUDPResolver(resolverLabel string) (*net.UDPConn, error) {
+// dialProtectedUDP resolves the address and dials it over UDP on a socket
+// protected from the VPN (PROTECT_PATH), for paths that have no Client.
+func dialProtectedUDP(resolverLabel string) (*net.UDPConn, error) {
 	addr, err := net.ResolveUDPAddr("udp", resolverLabel)
 	if err != nil {
 		return nil, err
@@ -295,8 +303,8 @@ type udpQueryTransport struct {
 }
 
 // newUDPQueryTransport creates a new transport for UDP queries to the specified resolver.
-func newUDPQueryTransport(resolverLabel string) (*udpQueryTransport, error) {
-	conn, err := dialUDPResolver(resolverLabel)
+func (c *Client) newUDPQueryTransport(ctx context.Context, resolverLabel string) (*udpQueryTransport, error) {
+	conn, err := c.dialUDPResolver(ctx, resolverLabel)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +331,7 @@ func (c *Client) exchangeDNSOverConnectionWith(ctx context.Context, conn Connect
 	if err := ctx.Err(); err != nil {
 		return VpnProto.Packet{}, false, err
 	}
-	udpConn, err := c.getUDPConnWithPoolSize(conn.ResolverLabel, poolSize)
+	udpConn, err := c.getUDPConnWithPoolSize(ctx, conn.ResolverLabel, poolSize)
 	if err != nil {
 		return VpnProto.Packet{}, false, err
 	}

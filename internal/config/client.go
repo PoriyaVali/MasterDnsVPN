@@ -24,22 +24,22 @@ import (
 )
 
 type ClientConfig struct {
-	ConfigDir                             string            `toml:"-"`
-	ConfigPath                            string            `toml:"-"`
-	ResolversFilePath                     string            `toml:"-"`
-	explicitRX_TX_Workers                 bool              `toml:"-"`
-	explicitTunnelProcessWorkers          bool              `toml:"-"`
-	ProtocolType                          string            `toml:"PROTOCOL_TYPE"`
-	Domains                               []string          `toml:"DOMAINS"`
-	ListenIP                              string            `toml:"LISTEN_IP"`
-	ListenPort                            int               `toml:"LISTEN_PORT"`
-	SOCKS5Auth                            bool              `toml:"SOCKS5_AUTH"`
-	SOCKS5User                            string            `toml:"SOCKS5_USER"`
-	SOCKS5Pass                            string            `toml:"SOCKS5_PASS"`
+	ConfigDir                    string   `toml:"-"`
+	ConfigPath                   string   `toml:"-"`
+	ResolversFilePath            string   `toml:"-"`
+	explicitRX_TX_Workers        bool     `toml:"-"`
+	explicitTunnelProcessWorkers bool     `toml:"-"`
+	ProtocolType                 string   `toml:"PROTOCOL_TYPE"`
+	Domains                      []string `toml:"DOMAINS"`
+	ListenIP                     string   `toml:"LISTEN_IP"`
+	ListenPort                   int      `toml:"LISTEN_PORT"`
+	SOCKS5Auth                   bool     `toml:"SOCKS5_AUTH"`
+	SOCKS5User                   string   `toml:"SOCKS5_USER"`
+	SOCKS5Pass                   string   `toml:"SOCKS5_PASS"`
 	// Abstract unix socket the VPN app listens on to protect our sockets, so
 	// our packets to the resolvers are not captured by the tunnel we feed.
 	// Empty on desktop/router builds, where nothing is capturing them.
-	ProtectPath                           string            `toml:"PROTECT_PATH"`
+	ProtectPath string `toml:"PROTECT_PATH"`
 	// Names answered directly instead of through the tunnel, and who answers
 	// them.
 	//
@@ -58,113 +58,125 @@ type ClientConfig struct {
 	// line, whose connections leave directly instead of through the tunnel -
 	// so Android can stop turning thousands of domestic ranges into VPN
 	// routes. Resolved against the config's directory like the name list.
-	BypassDomainsFile                     string            `toml:"BYPASS_DOMAINS_FILE"`
-	BypassDNSServers                      []string          `toml:"BYPASS_DNS_SERVERS"`
-	BypassCIDRsFile                       string            `toml:"BYPASS_CIDRS_FILE"`
-	LocalDNSEnabled                       bool              `toml:"LOCAL_DNS_ENABLED"`
-	LocalDNSIP                            string            `toml:"LOCAL_DNS_IP"`
-	LocalDNSPort                          int               `toml:"LOCAL_DNS_PORT"`
-	LocalDNSCacheMaxRecords               int               `toml:"LOCAL_DNS_CACHE_MAX_RECORDS"`
-	LocalDNSCacheTTLSeconds               float64           `toml:"LOCAL_DNS_CACHE_TTL_SECONDS"`
-	LocalDNSPendingTimeoutSec             float64           `toml:"LOCAL_DNS_PENDING_TIMEOUT_SECONDS"`
-	LocalDNSCachePersist                  bool              `toml:"LOCAL_DNS_CACHE_PERSIST_TO_FILE"`
-	LocalDNSCacheFlushSec                 float64           `toml:"LOCAL_DNS_CACHE_FLUSH_INTERVAL_SECONDS"`
-	ResolverBalancingStrategy             int               `toml:"RESOLVER_BALANCING_STRATEGY"`
-	PacketDuplicationCount                int               `toml:"PACKET_DUPLICATION_COUNT"`
-	SetupPacketDuplicationCount           int               `toml:"SETUP_PACKET_DUPLICATION_COUNT"`
-	StreamResolverFailoverResendThreshold int               `toml:"STREAM_RESOLVER_FAILOVER_RESEND_THRESHOLD"`
-	StreamResolverFailoverCooldownSec     float64           `toml:"STREAM_RESOLVER_FAILOVER_COOLDOWN"`
-	RecheckInactiveServersEnabled         bool              `toml:"RECHECK_INACTIVE_SERVERS_ENABLED"`
-	AutoDisableTimeoutServers             bool              `toml:"AUTO_DISABLE_TIMEOUT_SERVERS"`
-	AutoDisableTimeoutWindowSeconds       float64           `toml:"AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS"`
-	BaseEncodeData                        bool              `toml:"BASE_ENCODE_DATA"`
-	UploadCompressionType                 int               `toml:"UPLOAD_COMPRESSION_TYPE"`
-	DownloadCompressionType               int               `toml:"DOWNLOAD_COMPRESSION_TYPE"`
-	CompressionMinSize                    int               `toml:"COMPRESSION_MIN_SIZE"`
-	DataEncryptionMethod                  int               `toml:"DATA_ENCRYPTION_METHOD"`
-	EncryptionKey                         string            `toml:"ENCRYPTION_KEY"`
-	Uuid                                  string            `toml:"UUID"`
-	NodeSecret                            string            `toml:"NODE_SECRET"`
+	BypassDomainsFile                     string   `toml:"BYPASS_DOMAINS_FILE"`
+	BypassDNSServers                      []string `toml:"BYPASS_DNS_SERVERS"`
+	BypassCIDRsFile                       string   `toml:"BYPASS_CIDRS_FILE"`
+	LocalDNSEnabled                       bool     `toml:"LOCAL_DNS_ENABLED"`
+	LocalDNSIP                            string   `toml:"LOCAL_DNS_IP"`
+	LocalDNSPort                          int      `toml:"LOCAL_DNS_PORT"`
+	LocalDNSCacheMaxRecords               int      `toml:"LOCAL_DNS_CACHE_MAX_RECORDS"`
+	LocalDNSCacheTTLSeconds               float64  `toml:"LOCAL_DNS_CACHE_TTL_SECONDS"`
+	LocalDNSPendingTimeoutSec             float64  `toml:"LOCAL_DNS_PENDING_TIMEOUT_SECONDS"`
+	LocalDNSCachePersist                  bool     `toml:"LOCAL_DNS_CACHE_PERSIST_TO_FILE"`
+	LocalDNSCacheFlushSec                 float64  `toml:"LOCAL_DNS_CACHE_FLUSH_INTERVAL_SECONDS"`
+	ResolverBalancingStrategy             int      `toml:"RESOLVER_BALANCING_STRATEGY"`
+	PacketDuplicationCount                int      `toml:"PACKET_DUPLICATION_COUNT"`
+	SetupPacketDuplicationCount           int      `toml:"SETUP_PACKET_DUPLICATION_COUNT"`
+	StreamResolverFailoverResendThreshold int      `toml:"STREAM_RESOLVER_FAILOVER_RESEND_THRESHOLD"`
+	StreamResolverFailoverCooldownSec     float64  `toml:"STREAM_RESOLVER_FAILOVER_COOLDOWN"`
+	RecheckInactiveServersEnabled         bool     `toml:"RECHECK_INACTIVE_SERVERS_ENABLED"`
+	AutoSaveRankedResolvers               bool     `toml:"AUTO_SAVE_RANKED_RESOLVERS"`
+	AutoDisableTimeoutServers             bool     `toml:"AUTO_DISABLE_TIMEOUT_SERVERS"`
+	AutoDisableTimeoutWindowSeconds       float64  `toml:"AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS"`
+	FDControlUnixSocket                   string   `toml:"FD_CONTROL_UNIX_SOCKET"`
+	BaseEncodeData                        bool     `toml:"BASE_ENCODE_DATA"`
+	UploadCompressionType                 int      `toml:"UPLOAD_COMPRESSION_TYPE"`
+	DownloadCompressionType               int      `toml:"DOWNLOAD_COMPRESSION_TYPE"`
+	CompressionMinSize                    int      `toml:"COMPRESSION_MIN_SIZE"`
+	DataEncryptionMethod                  int      `toml:"DATA_ENCRYPTION_METHOD"`
+	EncryptionKey                         string   `toml:"ENCRYPTION_KEY"`
+	Uuid                                  string   `toml:"UUID"`
+	NodeSecret                            string   `toml:"NODE_SECRET"`
 	// DeviceID identifies this device to the node's device limit (session
 	// v2). Any stable string; it is hashed before it leaves the device.
-	DeviceID                              string            `toml:"DEVICE_ID"`
+	DeviceID string `toml:"DEVICE_ID"`
 	// SessionV2: "auto" (v2, falling back to v1 against a node that does not
 	// answer it), "on" (v2 only) or "off" (v1 only).
-	SessionV2                             string            `toml:"SESSION_V2"`
-	MinUploadMTU                          int               `toml:"MIN_UPLOAD_MTU"`
-	MinDownloadMTU                        int               `toml:"MIN_DOWNLOAD_MTU"`
-	MaxUploadMTU                          int               `toml:"MAX_UPLOAD_MTU"`
-	MaxDownloadMTU                        int               `toml:"MAX_DOWNLOAD_MTU"`
-	AutoRemoveLowMTUServers               bool              `toml:"AUTO_REMOVE_LOW_MTU_SERVERS"`
-	MTUTestRetries                        int               `toml:"MTU_TEST_RETRIES"`
-	MTUTestTimeout                        float64           `toml:"MTU_TEST_TIMEOUT"`
-	MTUTestParallelism                    int               `toml:"MTU_TEST_PARALLELISM"`
-	RX_TX_Workers                         int               `toml:"RX_TX_WORKERS"`
-	LegacyTunnelReaderWorkers             int               `toml:"TUNNEL_READER_WORKERS"`
-	LegacyTunnelWriterWorkers             int               `toml:"TUNNEL_WRITER_WORKERS"`
-	TunnelProcessWorkers                  int               `toml:"TUNNEL_PROCESS_WORKERS"`
-	TunnelPacketTimeoutSec                float64           `toml:"TUNNEL_PACKET_TIMEOUT_SECONDS"`
-	DispatcherIdlePollIntervalSeconds     float64           `toml:"DISPATCHER_IDLE_POLL_INTERVAL_SECONDS"`
-	PingAggressiveIntervalSeconds         float64           `toml:"PING_AGGRESSIVE_INTERVAL_SECONDS"`
-	PingLazyIntervalSeconds               float64           `toml:"PING_LAZY_INTERVAL_SECONDS"`
-	PingCooldownIntervalSeconds           float64           `toml:"PING_COOLDOWN_INTERVAL_SECONDS"`
-	PingColdIntervalSeconds               float64           `toml:"PING_COLD_INTERVAL_SECONDS"`
-	PingWarmThresholdSeconds              float64           `toml:"PING_WARM_THRESHOLD_SECONDS"`
-	PingCoolThresholdSeconds              float64           `toml:"PING_COOL_THRESHOLD_SECONDS"`
-	PingColdThresholdSeconds              float64           `toml:"PING_COLD_THRESHOLD_SECONDS"`
+	SessionV2                         string  `toml:"SESSION_V2"`
+	MinUploadMTU                      int     `toml:"MIN_UPLOAD_MTU"`
+	MinDownloadMTU                    int     `toml:"MIN_DOWNLOAD_MTU"`
+	MaxUploadMTU                      int     `toml:"MAX_UPLOAD_MTU"`
+	MaxDownloadMTU                    int     `toml:"MAX_DOWNLOAD_MTU"`
+	AutoRemoveLowMTUServers           bool    `toml:"AUTO_REMOVE_LOW_MTU_SERVERS"`
+	MTUTestRetries                    int     `toml:"MTU_TEST_RETRIES"`
+	MTUTestTimeout                    float64 `toml:"MTU_TEST_TIMEOUT"`
+	MTUTestParallelism                int     `toml:"MTU_TEST_PARALLELISM"`
+	MicroBurstTestEnabled             bool    `toml:"MICRO_BURST_TEST_ENABLED"`
+	MicroBurstPacketCount             int     `toml:"MICRO_BURST_PACKET_COUNT"`
+	MicroBurstParallelism             int     `toml:"MICRO_BURST_PARALLELISM"`
+	MaxActiveResolvers                int     `toml:"MAX_ACTIVE_RESOLVERS"`
+	MinBurstThroughputKBps            float64 `toml:"MIN_BURST_THROUGHPUT_KBPS"`
+	MaxBurstLossRatio                 float64 `toml:"MAX_BURST_LOSS_RATIO"`
+	RecheckBurstTestEnabled           bool    `toml:"RECHECK_BURST_TEST_ENABLED"`
+	RecheckBurstPacketCount           int     `toml:"RECHECK_BURST_PACKET_COUNT"`
+	InteractiveStatsEnabled           bool    `toml:"INTERACTIVE_STATS_ENABLED"`
+	RuntimeStatsIntervalSeconds       float64 `toml:"RUNTIME_STATS_INTERVAL_SECONDS"`
+	RX_TX_Workers                     int     `toml:"RX_TX_WORKERS"`
+	LegacyTunnelReaderWorkers         int     `toml:"TUNNEL_READER_WORKERS"`
+	LegacyTunnelWriterWorkers         int     `toml:"TUNNEL_WRITER_WORKERS"`
+	TunnelProcessWorkers              int     `toml:"TUNNEL_PROCESS_WORKERS"`
+	TunnelPacketTimeoutSec            float64 `toml:"TUNNEL_PACKET_TIMEOUT_SECONDS"`
+	DispatcherIdlePollIntervalSeconds float64 `toml:"DISPATCHER_IDLE_POLL_INTERVAL_SECONDS"`
+	PingAggressiveIntervalSeconds     float64 `toml:"PING_AGGRESSIVE_INTERVAL_SECONDS"`
+	PingLazyIntervalSeconds           float64 `toml:"PING_LAZY_INTERVAL_SECONDS"`
+	PingCooldownIntervalSeconds       float64 `toml:"PING_COOLDOWN_INTERVAL_SECONDS"`
+	PingColdIntervalSeconds           float64 `toml:"PING_COLD_INTERVAL_SECONDS"`
+	PingWarmThresholdSeconds          float64 `toml:"PING_WARM_THRESHOLD_SECONDS"`
+	PingCoolThresholdSeconds          float64 `toml:"PING_COOL_THRESHOLD_SECONDS"`
+	PingColdThresholdSeconds          float64 `toml:"PING_COLD_THRESHOLD_SECONDS"`
 	// While app connections are open, idle polling stays at this interval for
 	// this long after the last traffic instead of dropping to the cold
 	// interval. A DNS server can only answer a query, so this is how long an
 	// incoming chat message can wait at the server: up to the cold interval
 	// (15 s) without it. A window of 0 turns it off.
-	PingStreamIdleIntervalSeconds         float64           `toml:"PING_STREAM_IDLE_INTERVAL_SECONDS"`
-	PingStreamIdleWindowSeconds           float64           `toml:"PING_STREAM_IDLE_WINDOW_SECONDS"`
+	PingStreamIdleIntervalSeconds float64 `toml:"PING_STREAM_IDLE_INTERVAL_SECONDS"`
+	PingStreamIdleWindowSeconds   float64 `toml:"PING_STREAM_IDLE_WINDOW_SECONDS"`
 	// Queries kept in flight while the server still has data to send. Every
 	// answer carries one packet, so this is what download speed scales with.
 	// 0 = auto (4 x RX_TX_WORKERS, 32..256), negative = off.
-	PullPipelineDepth                     int               `toml:"PULL_PIPELINE_DEPTH"`
+	PullPipelineDepth int `toml:"PULL_PIPELINE_DEPTH"`
 	// Send a new connection's first bytes right behind its SYN, when the
 	// server says it holds them (servers that predate this never see it).
 	// Saves one tunnel round trip per connection. A connection the server
 	// then cannot open is closed instead of refused with a SOCKS error.
-	EarlyData                             bool              `toml:"EARLY_DATA"`
-	RXChannelSize                         int               `toml:"RX_CHANNEL_SIZE"`
-	DNSResponseFragmentTimeoutSeconds     float64           `toml:"DNS_RESPONSE_FRAGMENT_TIMEOUT_SECONDS"`
-	SOCKSUDPAssociateReadTimeoutSeconds   float64           `toml:"SOCKS_UDP_ASSOCIATE_READ_TIMEOUT_SECONDS"`
-	ClientTerminalStreamRetentionSeconds  float64           `toml:"CLIENT_TERMINAL_STREAM_RETENTION_SECONDS"`
-	ClientCancelledSetupRetentionSeconds  float64           `toml:"CLIENT_CANCELLED_SETUP_RETENTION_SECONDS"`
-	SessionInitRetryBaseSeconds           float64           `toml:"SESSION_INIT_RETRY_BASE_SECONDS"`
-	SessionInitRetryStepSeconds           float64           `toml:"SESSION_INIT_RETRY_STEP_SECONDS"`
-	SessionInitRetryLinearAfter           int               `toml:"SESSION_INIT_RETRY_LINEAR_AFTER"`
-	SessionInitRetryMaxSeconds            float64           `toml:"SESSION_INIT_RETRY_MAX_SECONDS"`
-	SessionInitBusyRetryIntervalSeconds   float64           `toml:"SESSION_INIT_BUSY_RETRY_INTERVAL_SECONDS"`
-	SessionInitRacingCount                int               `toml:"SESSION_INIT_RACING_COUNT"`
-	SaveMTUServersToFile                  bool              `toml:"SAVE_MTU_SERVERS_TO_FILE"`
-	MTUServersFileName                    string            `toml:"MTU_SERVERS_FILE_NAME"`
-	MTUServersFileFormat                  string            `toml:"MTU_SERVERS_FILE_FORMAT"`
-	MTUUsingSeparatorText                 string            `toml:"MTU_USING_SECTION_SEPARATOR_TEXT"`
-	MTURemovedServerLogFormat             string            `toml:"MTU_REMOVED_SERVER_LOG_FORMAT"`
-	MTUAddedServerLogFormat               string            `toml:"MTU_ADDED_SERVER_LOG_FORMAT"`
-	MTUReactiveAddedServerLogFormat       string            `toml:"MTU_REACTIVE_ADDED_SERVER_LOG_FORMAT"`
-	LogLevel                              string            `toml:"LOG_LEVEL"`
-	MaxPacketsPerBatch                    int               `toml:"MAX_PACKETS_PER_BATCH"`
-	ARQWindowSize                         int               `toml:"ARQ_WINDOW_SIZE"`
-	ARQInitialRTOSeconds                  float64           `toml:"ARQ_INITIAL_RTO_SECONDS"`
-	ARQMaxRTOSeconds                      float64           `toml:"ARQ_MAX_RTO_SECONDS"`
-	ARQControlInitialRTOSeconds           float64           `toml:"ARQ_CONTROL_INITIAL_RTO_SECONDS"`
-	ARQControlMaxRTOSeconds               float64           `toml:"ARQ_CONTROL_MAX_RTO_SECONDS"`
-	ARQMaxControlRetries                  int               `toml:"ARQ_MAX_CONTROL_RETRIES"`
-	ARQInactivityTimeoutSeconds           float64           `toml:"ARQ_INACTIVITY_TIMEOUT_SECONDS"`
-	ARQDataPacketTTLSeconds               float64           `toml:"ARQ_DATA_PACKET_TTL_SECONDS"`
-	ARQControlPacketTTLSeconds            float64           `toml:"ARQ_CONTROL_PACKET_TTL_SECONDS"`
-	ARQMaxDataRetries                     int               `toml:"ARQ_MAX_DATA_RETRIES"`
-	ARQDataNackMaxGap                     int               `toml:"ARQ_DATA_NACK_MAX_GAP"`
-	ARQDataNackInitialDelaySeconds        float64           `toml:"ARQ_DATA_NACK_INITIAL_DELAY_SECONDS"`
-	ARQDataNackRepeatSeconds              float64           `toml:"ARQ_DATA_NACK_REPEAT_SECONDS"`
-	ARQTerminalDrainTimeoutSec            float64           `toml:"ARQ_TERMINAL_DRAIN_TIMEOUT_SECONDS"`
-	ARQTerminalAckWaitTimeoutSec          float64           `toml:"ARQ_TERMINAL_ACK_WAIT_TIMEOUT_SECONDS"`
-	Resolvers                             []ResolverAddress `toml:"-"`
-	ResolverMap                           map[string]int    `toml:"-"`
+	EarlyData                            bool              `toml:"EARLY_DATA"`
+	RXChannelSize                        int               `toml:"RX_CHANNEL_SIZE"`
+	DNSResponseFragmentTimeoutSeconds    float64           `toml:"DNS_RESPONSE_FRAGMENT_TIMEOUT_SECONDS"`
+	SOCKSUDPAssociateReadTimeoutSeconds  float64           `toml:"SOCKS_UDP_ASSOCIATE_READ_TIMEOUT_SECONDS"`
+	ClientTerminalStreamRetentionSeconds float64           `toml:"CLIENT_TERMINAL_STREAM_RETENTION_SECONDS"`
+	ClientCancelledSetupRetentionSeconds float64           `toml:"CLIENT_CANCELLED_SETUP_RETENTION_SECONDS"`
+	SessionInitRetryBaseSeconds          float64           `toml:"SESSION_INIT_RETRY_BASE_SECONDS"`
+	SessionInitRetryStepSeconds          float64           `toml:"SESSION_INIT_RETRY_STEP_SECONDS"`
+	SessionInitRetryLinearAfter          int               `toml:"SESSION_INIT_RETRY_LINEAR_AFTER"`
+	SessionInitRetryMaxSeconds           float64           `toml:"SESSION_INIT_RETRY_MAX_SECONDS"`
+	SessionInitBusyRetryIntervalSeconds  float64           `toml:"SESSION_INIT_BUSY_RETRY_INTERVAL_SECONDS"`
+	SessionInitRacingCount               int               `toml:"SESSION_INIT_RACING_COUNT"`
+	SaveMTUServersToFile                 bool              `toml:"SAVE_MTU_SERVERS_TO_FILE"`
+	MTUServersFileName                   string            `toml:"MTU_SERVERS_FILE_NAME"`
+	MTUServersFileFormat                 string            `toml:"MTU_SERVERS_FILE_FORMAT"`
+	MTUUsingSeparatorText                string            `toml:"MTU_USING_SECTION_SEPARATOR_TEXT"`
+	MTURemovedServerLogFormat            string            `toml:"MTU_REMOVED_SERVER_LOG_FORMAT"`
+	MTUAddedServerLogFormat              string            `toml:"MTU_ADDED_SERVER_LOG_FORMAT"`
+	MTUReactiveAddedServerLogFormat      string            `toml:"MTU_REACTIVE_ADDED_SERVER_LOG_FORMAT"`
+	LogLevel                             string            `toml:"LOG_LEVEL"`
+	MaxPacketsPerBatch                   int               `toml:"MAX_PACKETS_PER_BATCH"`
+	ARQWindowSize                        int               `toml:"ARQ_WINDOW_SIZE"`
+	ARQInitialRTOSeconds                 float64           `toml:"ARQ_INITIAL_RTO_SECONDS"`
+	ARQMaxRTOSeconds                     float64           `toml:"ARQ_MAX_RTO_SECONDS"`
+	ARQControlInitialRTOSeconds          float64           `toml:"ARQ_CONTROL_INITIAL_RTO_SECONDS"`
+	ARQControlMaxRTOSeconds              float64           `toml:"ARQ_CONTROL_MAX_RTO_SECONDS"`
+	ARQMaxControlRetries                 int               `toml:"ARQ_MAX_CONTROL_RETRIES"`
+	ARQInactivityTimeoutSeconds          float64           `toml:"ARQ_INACTIVITY_TIMEOUT_SECONDS"`
+	ARQDataPacketTTLSeconds              float64           `toml:"ARQ_DATA_PACKET_TTL_SECONDS"`
+	ARQControlPacketTTLSeconds           float64           `toml:"ARQ_CONTROL_PACKET_TTL_SECONDS"`
+	ARQMaxDataRetries                    int               `toml:"ARQ_MAX_DATA_RETRIES"`
+	ARQDataNackMaxGap                    int               `toml:"ARQ_DATA_NACK_MAX_GAP"`
+	ARQDataNackInitialDelaySeconds       float64           `toml:"ARQ_DATA_NACK_INITIAL_DELAY_SECONDS"`
+	ARQDataNackRepeatSeconds             float64           `toml:"ARQ_DATA_NACK_REPEAT_SECONDS"`
+	ARQTerminalDrainTimeoutSec           float64           `toml:"ARQ_TERMINAL_DRAIN_TIMEOUT_SECONDS"`
+	ARQTerminalAckWaitTimeoutSec         float64           `toml:"ARQ_TERMINAL_ACK_WAIT_TIMEOUT_SECONDS"`
+	Resolvers                            []ResolverAddress `toml:"-"`
+	ResolverMap                          map[string]int    `toml:"-"`
 
 	// Resolvers given inline instead of in a file. When set it wins over any
 	// resolver file, so one SERVERS entry can carry its own list.
@@ -218,6 +230,10 @@ type ClientConfigFlagBinder struct {
 	flagToField map[string]string
 }
 
+func DefaultClientConfig() ClientConfig {
+	return defaultClientConfig()
+}
+
 func defaultClientConfig() ClientConfig {
 	return ClientConfig{
 		ProtocolType:                          "SOCKS5",
@@ -236,14 +252,16 @@ func defaultClientConfig() ClientConfig {
 		LocalDNSPendingTimeoutSec:             300.0,
 		LocalDNSCachePersist:                  true,
 		LocalDNSCacheFlushSec:                 60.0,
-		ResolverBalancingStrategy:             2,
+		ResolverBalancingStrategy:             9,
 		PacketDuplicationCount:                2,
 		SetupPacketDuplicationCount:           2,
 		StreamResolverFailoverResendThreshold: 2,
 		StreamResolverFailoverCooldownSec:     2.5,
 		RecheckInactiveServersEnabled:         true,
+		AutoSaveRankedResolvers:               true,
 		AutoDisableTimeoutServers:             true,
 		AutoDisableTimeoutWindowSeconds:       30.0,
+		FDControlUnixSocket:                   "",
 		BaseEncodeData:                        false,
 		UploadCompressionType:                 compression.TypeOff,
 		DownloadCompressionType:               compression.TypeOff,
@@ -258,6 +276,15 @@ func defaultClientConfig() ClientConfig {
 		MTUTestRetries:                        2,
 		MTUTestTimeout:                        2.0,
 		MTUTestParallelism:                    16,
+		MicroBurstTestEnabled:                 true,
+		MicroBurstPacketCount:                 6,
+		MicroBurstParallelism:                 8,
+		MaxActiveResolvers:                    15,
+		MinBurstThroughputKBps:                0.0,
+		MaxBurstLossRatio:                     0.20,
+		RecheckBurstTestEnabled:               true,
+		RecheckBurstPacketCount:               4,
+		RuntimeStatsIntervalSeconds:           60.0,
 		RX_TX_Workers:                         4,
 		TunnelProcessWorkers:                  0,
 		TunnelPacketTimeoutSec:                10.0,
@@ -460,6 +487,7 @@ func finalizeClientConfigCommon(cfg ClientConfig, requireTunnel bool) (ClientCon
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "INFO"
 	}
+	cfg.FDControlUnixSocket = strings.TrimSpace(cfg.FDControlUnixSocket)
 
 	switch cfg.ProtocolType {
 	case "", "SOCKS5":
@@ -512,7 +540,7 @@ func finalizeClientConfigCommon(cfg ClientConfig, requireTunnel bool) (ClientCon
 
 	cfg.CompressionMinSize = defaultIntBelow(cfg.CompressionMinSize, 100, compression.DefaultMinSize)
 
-	if cfg.ResolverBalancingStrategy < 0 || cfg.ResolverBalancingStrategy > 8 {
+	if cfg.ResolverBalancingStrategy < 0 || cfg.ResolverBalancingStrategy > 9 {
 		return cfg, fmt.Errorf("invalid RESOLVER_BALANCING_STRATEGY: %d", cfg.ResolverBalancingStrategy)
 	}
 
@@ -554,6 +582,17 @@ func finalizeClientConfigCommon(cfg ClientConfig, requireTunnel bool) (ClientCon
 	cfg.MTUTestRetries = defaultIntBelow(cfg.MTUTestRetries, 1, 1)
 	cfg.MTUTestTimeout = defaultFloatAtMostZero(cfg.MTUTestTimeout, 2.0)
 	cfg.MTUTestParallelism = defaultIntBelow(cfg.MTUTestParallelism, 1, 1)
+	cfg.MicroBurstPacketCount = clampInt(defaultIntBelow(cfg.MicroBurstPacketCount, 2, 6), 2, 32)
+	cfg.MicroBurstParallelism = clampInt(defaultIntBelow(cfg.MicroBurstParallelism, 1, 8), 1, 128)
+	cfg.MaxActiveResolvers = clampInt(defaultIntBelow(cfg.MaxActiveResolvers, 0, 15), 0, 1024)
+	cfg.MaxBurstLossRatio = clampFloat(defaultFloatBelow(cfg.MaxBurstLossRatio, 0.0, 0.20), 0.0, 1.0)
+	cfg.MinBurstThroughputKBps = clampFloat(defaultFloatBelow(cfg.MinBurstThroughputKBps, 0.0, 0.0), 0.0, 100000.0)
+	cfg.RecheckBurstPacketCount = clampInt(defaultIntBelow(cfg.RecheckBurstPacketCount, 2, 4), 2, 32)
+	if cfg.RuntimeStatsIntervalSeconds < 0.0 {
+		cfg.RuntimeStatsIntervalSeconds = 0.0
+	} else if cfg.RuntimeStatsIntervalSeconds > 0.0 {
+		cfg.RuntimeStatsIntervalSeconds = clampFloat(cfg.RuntimeStatsIntervalSeconds, 1.0, 86400.0)
+	}
 	legacyRX_TX_Workers := max(cfg.LegacyTunnelReaderWorkers, cfg.LegacyTunnelWriterWorkers)
 	if !cfg.explicitRX_TX_Workers && legacyRX_TX_Workers > 0 {
 		cfg.RX_TX_Workers = legacyRX_TX_Workers
@@ -616,8 +655,8 @@ func finalizeClientConfigCommon(cfg ClientConfig, requireTunnel bool) (ClientCon
 		return cfg, nil
 	}
 
-	if cfg.EncryptionKey == "" {
-		return cfg, fmt.Errorf("ENCRYPTION_KEY is required in client config")
+	if cfg.DataEncryptionMethod != 0 && cfg.EncryptionKey == "" {
+		return cfg, fmt.Errorf("ENCRYPTION_KEY is required when DATA_ENCRYPTION_METHOD is not 0 (None)")
 	}
 
 	if len(cfg.Domains) == 0 {

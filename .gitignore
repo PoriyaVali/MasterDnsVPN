@@ -20,9 +20,12 @@ logs/
 *.bak
 *.tmp
 *.exe
+*.exe~
 build/
 .gocache
 .bench/
+live-configs/
+.kilo/
+.scratch/
+.agents/
 
-# local knowledge-graph output
-graphify-out/

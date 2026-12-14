@@ -10,6 +10,7 @@ package udpserver
 import (
 	"container/heap"
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 
 	"masterdnsvpn-go/internal/config"
 	dnsCache "masterdnsvpn-go/internal/dnscache"
+	DnsParser "masterdnsvpn-go/internal/dnsparser"
 	domainMatcher "masterdnsvpn-go/internal/domainmatcher"
 	fragmentStore "masterdnsvpn-go/internal/fragmentstore"
 	"masterdnsvpn-go/internal/logger"
@@ -94,6 +96,7 @@ type Server struct {
 	refusedInitsReportArmed  atomic.Bool
 	// earlyData: hold stream data that overtakes its SYN (early_data.go).
 	earlyData bool
+	fallback  *udpFallbackManager
 }
 
 // request carries one query from the socket that read it to a worker. It is
@@ -112,6 +115,15 @@ type request struct {
 	conn *net.UDPConn
 	// reply sends the response back on a TCP connection; nil for UDP.
 	reply func([]byte)
+
+	// Set only with a UDP fallback (FALLBACK): the reader parsed the query
+	// already to tell DNS from other traffic, and the reply goes out through
+	// the fallback's route epoch for fallbackPeer.
+	parsed        DnsParser.LitePacket
+	parseErr      error
+	hasParsedDNS  bool
+	fallbackEpoch *udpFallbackRouteEpoch
+	fallbackPeer  *net.UDPAddr
 }
 
 type postSessionValidation struct {
@@ -373,27 +385,73 @@ func (s *Server) Run(ctx context.Context) error {
 // Listen binds the UDP sockets before returning. The returned function runs
 // the server once and owns the sockets.
 func (s *Server) Listen() (func(context.Context) error, error) {
-	conns, err := s.openUDPListeners()
+	var fallbackAddr *net.UDPAddr
+	if s.cfg.FallbackAddress != "" {
+		resolved, err := net.ResolveUDPAddr("udp", s.cfg.FallbackAddress)
+		if err != nil {
+			return nil, fmt.Errorf("resolve fallback address %q: %w", s.cfg.FallbackAddress, err)
+		}
+		if resolved.IP.IsUnspecified() {
+			return nil, fmt.Errorf("fallback address %q resolves to an unspecified address", s.cfg.FallbackAddress)
+		}
+		fallbackAddr = resolved
+	}
+
+	readerCount := s.cfg.EffectiveUDPReaders()
+	if fallbackAddr != nil {
+		// Fallback classification is stateful and order-sensitive per source.
+		readerCount = 1
+	}
+	conns, err := s.openUDPListeners(readerCount)
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) error { return s.serve(ctx, conns) }, nil
+	return func(ctx context.Context) error { return s.serve(ctx, conns, readerCount, fallbackAddr) }, nil
 }
 
-func (s *Server) serve(ctx context.Context, conns []*net.UDPConn) error {
+func (s *Server) serve(ctx context.Context, conns []*net.UDPConn, readerCount int, fallbackAddr *net.UDPAddr) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	defer func() {
+	var closeListenersOnce sync.Once
+	closeListeners := func() {
+		closeListenersOnce.Do(func() {
+			for _, conn := range conns {
+				_ = conn.Close()
+			}
+		})
+	}
+	defer closeListeners()
+
+	var fallback *udpFallbackManager
+	if fallbackAddr != nil {
 		for _, conn := range conns {
-			_ = conn.Close()
+			localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+			if !ok {
+				continue
+			}
+			targetsListener, err := fallbackTargetsListener(localAddr, fallbackAddr)
+			if err != nil {
+				return fmt.Errorf("validate fallback address %s against UDP listener %s: %w", fallbackAddr, localAddr, err)
+			}
+			if targetsListener {
+				return fmt.Errorf("fallback address %s resolves to the UDP listener and would loop", fallbackAddr)
+			}
 		}
-	}()
+
+		fallback = newUDPFallbackManager(fallbackAddr, s.log)
+		s.fallback = fallback
+		defer func() {
+			closeListeners()
+			fallback.Close()
+			s.fallback = nil
+		}()
+	}
 
 	s.log.Infof(
 		"\U0001F4E1 <green>UDP Listener Ready, Addr: <cyan>%s</cyan>, Readers: <cyan>%d</cyan>, Workers: <cyan>%d</cyan>, Queue: <cyan>%d</cyan>, Sockets: <cyan>%d</cyan></green>",
 		s.cfg.Address(),
-		s.cfg.EffectiveUDPReaders(),
+		readerCount,
 		s.cfg.EffectiveDNSRequestWorkers(),
 		s.cfg.EffectiveMaxConcurrentRequests(),
 		len(conns),
@@ -414,14 +472,15 @@ func (s *Server) serve(ctx context.Context, conns []*net.UDPConn) error {
 
 	go func() {
 		<-runCtx.Done()
-		for _, conn := range conns {
-			_ = conn.Close()
+		closeListeners()
+		if fallback != nil {
+			fallback.Close()
 		}
 	}()
 
 	readErrCh := make(chan error, max(1, len(conns)))
 	var readerWG sync.WaitGroup
-	s.startReaders(runCtx, conns, reqCh, readErrCh, &readerWG)
+	s.startReaders(runCtx, conns, readerCount, reqCh, readErrCh, &readerWG)
 
 	// TCP feeds the same queue and workers. It stops with the UDP readers,
 	// and all its senders are gone before the queue is closed.
@@ -433,6 +492,9 @@ func (s *Server) serve(ctx context.Context, conns []*net.UDPConn) error {
 	readerWG.Wait()
 	stopTCP()
 	tcpWG.Wait()
+	// A UDP reply can be waiting for send-buffer space. Close the listener
+	// before waiting for workers or fallback reply loops so teardown unblocks it.
+	closeListeners()
 	close(reqCh)
 	workerWG.Wait()
 	cancel()
@@ -453,4 +515,43 @@ func (s *Server) serve(ctx context.Context, conns []*net.UDPConn) error {
 	default:
 		return nil
 	}
+}
+
+func fallbackTargetsListener(listener *net.UDPAddr, target *net.UDPAddr) (bool, error) {
+	if listener == nil || target == nil || listener.Port != target.Port {
+		return false, nil
+	}
+	if target.IP.IsUnspecified() {
+		return true, nil
+	}
+	if listener.IP.Equal(target.IP) && listener.Zone == target.Zone {
+		return true, nil
+	}
+	if !listener.IP.IsUnspecified() {
+		return false, nil
+	}
+	if listener.IP.To4() != nil && target.IP.To4() == nil {
+		return false, nil
+	}
+	if target.IP.IsLoopback() {
+		return true, nil
+	}
+
+	interfaceAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false, fmt.Errorf("enumerate local interface addresses: %w", err)
+	}
+	for _, addr := range interfaceAddrs {
+		var ip net.IP
+		switch value := addr.(type) {
+		case *net.IPNet:
+			ip = value.IP
+		case *net.IPAddr:
+			ip = value.IP
+		}
+		if ip != nil && ip.Equal(target.IP) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

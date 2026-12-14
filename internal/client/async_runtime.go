@@ -21,7 +21,6 @@ import (
 	DnsParser "masterdnsvpn-go/internal/dnsparser"
 	Enums "masterdnsvpn-go/internal/enums"
 	fragmentStore "masterdnsvpn-go/internal/fragmentstore"
-	"masterdnsvpn-go/internal/netutil"
 	VpnProto "masterdnsvpn-go/internal/vpnproto"
 )
 
@@ -95,6 +94,7 @@ func (c *Client) StopAsyncRuntime() {
 		c.pingManager.Stop()
 	}
 
+	c.SaveRankedResolversToFile()
 	c.resetRuntimeBindings(false)
 }
 
@@ -325,18 +325,7 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	// 3. Open dedicated UDP sockets for each RX/TX worker.
 	conns := make([]*net.UDPConn, 0, c.tunnelRX_TX_Workers)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
-		// Protected before bind: these carry our queries to the resolvers, and
-		// the TUN we are feeding would otherwise capture them.
-		lc := net.ListenConfig{Control: netutil.Control(c.cfg.ProtectPath)}
-		pc, err := lc.ListenPacket(context.Background(), "udp", ":0")
-		var conn *net.UDPConn
-		if err == nil {
-			conn, _ = pc.(*net.UDPConn)
-			if conn == nil {
-				_ = pc.Close()
-				err = fmt.Errorf("unexpected packet conn type %T", pc)
-			}
-		}
+		conn, err := c.listenUDPProtected(runtimeCtx, ":0")
 		if err != nil {
 			for _, opened := range conns {
 				_ = opened.Close()
