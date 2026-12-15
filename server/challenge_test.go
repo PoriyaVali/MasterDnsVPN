@@ -357,6 +357,9 @@ func runChallenge(t *testing.T, idx int, sc challengeScenario) string {
 			for _, k := range killers {
 				k.Store(true)
 			}
+			if os.Getenv("MDNS_CHALLENGE_LOG") != "" {
+				fmt.Printf("%s challenge: %d resolvers went silent\n", time.Now().Format("2006/01/02 15:04:05.000"), len(killers))
+			}
 		}
 	}
 	limit := 120 * time.Second

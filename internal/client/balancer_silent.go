@@ -17,8 +17,12 @@ import (
 const (
 	// silentMinSends unanswered sends in a row, over at least
 	// silentMinWait (or silentRTTFactor of the resolver's average round
-	// trip, if longer), make a resolver silent.
-	silentMinSends  = 8
+	// trip, if longer), make a resolver silent. Twelve in a row happen by
+	// chance at 36% loss (20% each way) once in 200000; eight did once in
+	// a heavyloss challenge run, while sparse keepalives were the only
+	// traffic. The resolvers that went silent in failover had 18-46
+	// unanswered when the 2 s passed.
+	silentMinSends  = 12
 	silentMinWait   = 2 * time.Second
 	silentRTTFactor = 4
 	// silentProbeEvery is how often a silent resolver still gets one copy,
@@ -30,6 +34,7 @@ type resolverSilence struct {
 	unanswered      atomic.Uint32
 	unansweredSince atomic.Int64 // UnixNano of the first unanswered send
 	lastProbe       atomic.Int64 // UnixNano
+	reported        atomic.Bool  // the silence was logged
 }
 
 func (s *resolverSilence) noteSend(at time.Time) {
@@ -38,20 +43,29 @@ func (s *resolverSilence) noteSend(at time.Time) {
 	}
 }
 
-func (s *resolverSilence) noteAnswer() {
+// noteAnswer reports whether the resolver had been reported silent.
+func (s *resolverSilence) noteAnswer() bool {
 	s.unanswered.Store(0)
+	return s.reported.Load() && s.reported.Swap(false)
 }
 
-func (stats *connectionStats) silentAt(now time.Time) bool {
+// silentAt reports whether the resolver is silent at now. mtuRTT, the round
+// trip its MTU test measured, stands in for its average round trip until
+// live answers give one: on a throttled path (1.7 s) a resolver was silent
+// at startup otherwise.
+func (stats *connectionStats) silentAt(now time.Time, mtuRTT time.Duration) bool {
 	if stats == nil || stats.silence.unanswered.Load() < silentMinSends {
 		return false
 	}
-	wait := silentMinWait
+	rtt := mtuRTT
 	if count := stats.rttCount.Load(); count > 0 {
-		avg := time.Duration(stats.rttMicrosSum.Load()/count) * time.Microsecond
-		if avg*silentRTTFactor > wait {
-			wait = avg * silentRTTFactor
+		if avg := time.Duration(stats.rttMicrosSum.Load()/count) * time.Microsecond; avg > rtt {
+			rtt = avg
 		}
+	}
+	wait := silentMinWait
+	if rtt*silentRTTFactor > wait {
+		wait = rtt * silentRTTFactor
 	}
 	since := stats.silence.unansweredSince.Load()
 	return since != 0 && now.Sub(time.Unix(0, since)) >= wait
@@ -74,7 +88,7 @@ func (b *Balancer) answeringResolvers(active []Connection, now time.Time) (answe
 	silent := scratch[:0]
 	silentCount := 0
 	for _, conn := range active {
-		isSilent := b.statsForKey(conn.Key).silentAt(now)
+		isSilent := b.statsForKey(conn.Key).silentAt(now, conn.MTUResolveTime)
 		silent = append(silent, isSilent)
 		if isSilent {
 			silentCount++
@@ -87,7 +101,14 @@ func (b *Balancer) answeringResolvers(active []Connection, now time.Time) (answe
 	for i, conn := range active {
 		if !silent[i] {
 			answering = append(answering, conn)
-		} else if b.statsForKey(conn.Key).takeProbe(now) {
+			continue
+		}
+		stats := b.statsForKey(conn.Key)
+		if stats.silence.reported.CompareAndSwap(false, true) && b.log != nil {
+			b.log.Warnf("<yellow>Resolver stopped answering: <cyan>%s</cyan> (%d queries unanswered); probing it once a second</yellow>",
+				conn.ResolverLabel, stats.silence.unanswered.Load())
+		}
+		if stats.takeProbe(now) {
 			probes = append(probes, conn)
 		}
 	}

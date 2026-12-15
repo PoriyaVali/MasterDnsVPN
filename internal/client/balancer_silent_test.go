@@ -81,13 +81,13 @@ func TestSilenceWaitsForTheResolversRoundTrip(t *testing.T) {
 	now := time.Now()
 	sendSilentQueries(c, "fast", "192.0.2.1", now.Add(-time.Second), silentMinSends)
 	sendSilentQueries(c, "slow", "192.0.2.2", now.Add(-3*time.Second), silentMinSends)
-	if c.balancer.statsForKey("fast").silentAt(now) {
+	if c.balancer.statsForKey("fast").silentAt(now, 0) {
 		t.Fatal("silent after 1 s")
 	}
-	if c.balancer.statsForKey("slow").silentAt(now) {
+	if c.balancer.statsForKey("slow").silentAt(now, 0) {
 		t.Fatal("a resolver with a 1.7 s round trip is silent after 3 s")
 	}
-	if !c.balancer.statsForKey("slow").silentAt(now.Add(5 * time.Second)) {
+	if !c.balancer.statsForKey("slow").silentAt(now.Add(5*time.Second), 0) {
 		t.Fatal("not silent after 8 s, over four of its round trips")
 	}
 }
@@ -104,5 +104,22 @@ func TestAllSilentKeepsSelecting(t *testing.T) {
 	got, err := c.balancer.SelectTargets(0, 0, 2)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("got %v, %v: want both resolvers", selectedKeys(got), err)
+	}
+}
+
+// Before live answers give a round trip, the MTU test's stands in for it.
+func TestSilenceUsesTheMTURoundTripUntilLiveOnes(t *testing.T) {
+	c := buildTestClientWithResolvers(config.ClientConfig{
+		ResolverBalancingStrategy:       BalancingLeastLoss,
+		AutoDisableTimeoutWindowSeconds: 30,
+	}, "slow")
+	now := time.Now()
+	sendSilentQueries(c, "slow", "192.0.2.1", now.Add(-3*time.Second), silentMinSends)
+	stats := c.balancer.statsForKey("slow")
+	if !stats.silentAt(now, 0) {
+		t.Fatal("without any round trip, 3 s of no answers is silent")
+	}
+	if stats.silentAt(now, 1700*time.Millisecond) {
+		t.Fatal("a resolver whose MTU test took 1.7 s is silent after 3 s")
 	}
 }

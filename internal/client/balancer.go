@@ -873,8 +873,8 @@ func (b *Balancer) TrackResolverSuccess(
 	if !ok || sample.serverKey == "" {
 		return
 	}
-	if stats := b.statsForKey(sample.serverKey); stats != nil {
-		stats.silence.noteAnswer()
+	if stats := b.statsForKey(sample.serverKey); stats != nil && stats.silence.noteAnswer() && b.log != nil {
+		b.log.Infof("<green>Resolver answering again: <cyan>%s</cyan></green>", addr.String())
 	}
 	if sample.timedOut && !sample.timedOutAt.IsZero() {
 		b.RetractTimeout(sample.serverKey, receivedAt, window)
