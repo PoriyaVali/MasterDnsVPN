@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,6 +100,9 @@ var challengeScenarios = []challengeScenario{
 		relays: append(
 			many(6, challengeRelay{path: path(60*time.Millisecond, 20*time.Millisecond, 0.02)}),
 			many(114, challengeRelay{silent: true})...)},
+	// single is failover's survivor alone: what one resolver carries.
+	{name: "single", scan: shortListScan,
+		relays: many(1, challengeRelay{path: path(60*time.Millisecond, 20*time.Millisecond, 0.02)})},
 	{name: "failover", scan: shortListScan, failover: true,
 		relays: append(
 			many(1, challengeRelay{path: path(60*time.Millisecond, 20*time.Millisecond, 0.02)}),
@@ -242,6 +246,13 @@ func kib(n int64, d time.Duration) float64 {
 	return float64(n) / 1024 / d.Seconds()
 }
 
+// challengeSeedOffset (MDNS_CHALLENGE_SEED) changes every relay's loss and
+// jitter pattern, to tell a behaviour from one unlucky pattern.
+func challengeSeedOffset() uint64 {
+	n, _ := strconv.ParseUint(os.Getenv("MDNS_CHALLENGE_SEED"), 10, 32)
+	return n
+}
+
 func runChallenge(t *testing.T, idx int, sc challengeScenario) string {
 	app := startPerfApp(t)
 	node := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: startPerfNode(t, app)}
@@ -250,7 +261,7 @@ func runChallenge(t *testing.T, idx int, sc challengeScenario) string {
 	var killers []*atomic.Bool
 	for i, r := range sc.relays {
 		p := r.path
-		p.seed = uint64(idx*1000 + i + 1)
+		p.seed = uint64(idx*1000+i+1) + challengeSeedOffset()*100000
 		p.counts = counts
 		p.blackout = &atomic.Bool{}
 		if r.silent {
@@ -268,7 +279,28 @@ func runChallenge(t *testing.T, idx int, sc challengeScenario) string {
 	if lvl := os.Getenv("MDNS_CHALLENGE_LOG"); lvl != "" {
 		profile = strings.Replace(profile, `LOG_LEVEL = "ERROR"`, `LOG_LEVEL = "`+lvl+`"`, 1)
 	}
-	port := startPerfClientProfile(t, relays, profile, sc.scan+"\n"+os.Getenv("MDNS_CHALLENGE_EXTRA"))
+	extra := sc.scan
+	// MDNS_CHALLENGE_EXTRA lines replace the profile's line for the same key,
+	// or are added when the profile has none.
+	for _, line := range strings.Split(os.Getenv("MDNS_CHALLENGE_EXTRA"), "\n") {
+		key, _, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		replaced := false
+		lines := strings.Split(profile, "\n")
+		for i, l := range lines {
+			if k, _, ok := strings.Cut(l, "="); ok && strings.TrimSpace(k) == key {
+				lines[i], replaced = line, true
+			}
+		}
+		profile = strings.Join(lines, "\n")
+		if !replaced {
+			extra += "\n" + line
+		}
+	}
+	port := startPerfClientProfile(t, relays, profile, extra)
 	var ready time.Duration
 	readyErr := fmt.Errorf("not ready")
 	for time.Since(started) < 150*time.Second {

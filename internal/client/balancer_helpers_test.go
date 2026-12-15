@@ -8,7 +8,9 @@ import (
 )
 
 // feed gives resolver key n answered queries of the given round trip and
-// lost ones, through the paths the runtime uses.
+// lost ones, through the paths the runtime uses. The lost ones come first:
+// a resolver whose last queries went unanswered is silent
+// (balancer_silent.go), which is not what a lossy one is.
 func feed(t *testing.T, c *Client, key string, ip string, rtt time.Duration, answered, lost int) {
 	t.Helper()
 	addr := &net.UDPAddr{IP: net.ParseIP(ip), Port: 53}
@@ -18,7 +20,7 @@ func feed(t *testing.T, c *Client, key string, ip string, rtt time.Duration, ans
 		binary.BigEndian.PutUint16(p, uint16(i))
 		at := start.Add(time.Duration(i) * 50 * time.Millisecond)
 		c.balancer.TrackResolverSend(p, addr.String(), "", key, at, 10*time.Second)
-		if i < answered {
+		if i >= lost {
 			c.balancer.TrackResolverSuccess(p, addr, "", at.Add(rtt), 0)
 		}
 	}

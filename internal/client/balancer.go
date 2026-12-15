@@ -135,6 +135,7 @@ type connectionStats struct {
 	windowLost      atomic.Uint32
 	windowMu        sync.Mutex
 	halfLifeRunning atomic.Bool
+	silence         resolverSilence
 }
 
 const connectionStatsHalfLifeThreshold = 1000
@@ -835,6 +836,7 @@ func (b *Balancer) TrackResolverSend(
 	b.ReportSend(serverKey)
 	if stats := b.statsForKey(serverKey); stats != nil {
 		stats.recordWindowSend(sentAt, window)
+		stats.silence.noteSend(sentAt)
 	}
 }
 
@@ -870,6 +872,9 @@ func (b *Balancer) TrackResolverSuccess(
 
 	if !ok || sample.serverKey == "" {
 		return
+	}
+	if stats := b.statsForKey(sample.serverKey); stats != nil {
+		stats.silence.noteAnswer()
 	}
 	if sample.timedOut && !sample.timedOutAt.IsZero() {
 		b.RetractTimeout(sample.serverKey, receivedAt, window)
@@ -1032,7 +1037,7 @@ func (b *Balancer) GetBestConnection() (Connection, bool) {
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active := b.pool.ActiveResolvers()
+	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
 	if len(active) == 0 {
 		return Connection{}, false
 	}
@@ -1069,7 +1074,7 @@ func (b *Balancer) GetBestConnectionExcluding(excludeKey string) (Connection, bo
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active := b.pool.ActiveResolvers()
+	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
 	if len(active) == 0 {
 		return Connection{}, false
 	}
@@ -1119,8 +1124,17 @@ func (b *Balancer) SelectTargets(packetType uint8, streamID uint16, requiredCoun
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active := b.pool.ActiveResolvers()
+	// Silent resolvers get no copies while another answers, only a probe
+	// copy each silentProbeEvery (balancer_silent.go).
+	active, probes := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
+	selected, err := b.selectTargetsLocked(active, packetType, streamID, requiredCount)
+	if err == nil && len(probes) > 0 {
+		selected = append(selected, probes...)
+	}
+	return selected, err
+}
 
+func (b *Balancer) selectTargetsLocked(active []Connection, packetType uint8, streamID uint16, requiredCount int) ([]Connection, error) {
 	// 1. Normalize count: 1 <= requiredCount <= len(active)
 	requiredCount = normalizeRequiredCount(len(active), requiredCount, 1)
 	if requiredCount <= 0 {
@@ -1717,7 +1731,7 @@ func (b *Balancer) GetUniqueConnections(requiredCount int) []Connection {
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active := b.pool.ActiveResolvers()
+	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.getUniqueConnectionsLocked(active, requiredCount)
