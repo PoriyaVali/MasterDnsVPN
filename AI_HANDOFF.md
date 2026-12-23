@@ -1,5 +1,45 @@
 # AI work log and handoff
 
+## Active handoff - 2026-12-23 - Claude - ARQ: a repeated packet that was forgotten held a stream's end back for two minutes; NOT RELEASED
+
+Branch claude/zealous-bell-5p6dzk on top of multiuser 7b6aab7 (internal/arq/arq.go and the new
+internal/arq/resend_race_test.go). The owner's brief: work on the cores themselves. Not merged, not
+tagged, no build published.
+
+Defect. `checkRetransmits` offered a packet to the queue and noted afterwards that it was waiting
+there (`Dispatched = false`). The sender runs on another goroutine and can take the packet out of
+the queue in between, and `NoteTXPacketDequeued` then notes that it has left. The late note
+overwrote that. The packet counted as still queued from then on, and what is queued is not repeated:
+if it or its ACK was lost, the stream never drained. The peer had all the data and learned only from
+the drain timeout, 120 s later, that it had ended - a browser shows a page that never finishes
+loading. Control packets are not affected, their notes are made under the lock that covers the push.
+
+Fix: the note is made before the push and taken back if the queue refuses the packet. A packet that
+was acknowledged in the meantime is not offered any more. The packet format, the configuration and
+the timers are unchanged.
+
+Measured (a real node and client on loopback, 20% of the packets lost each way, 256 KiB downloads,
+ends that did not arrive within 20 s):
+- 7b6aab7: 4 of 176. 0 of 40 on an idle machine, the rest on a busy one - the window is short.
+- this branch: 0 of 120, 80 of them on a busy machine.
+- MDNS_CHALLENGE=1 TestChallenge, each of the eight scenarios once on both: no regression beyond the
+  spread between runs, no failed connection.
+
+Tests (both fail with the change reverted):
+- internal/arq/resend_race_test.go: a packet that leaves the queue at once is repeated again; a
+  refused packet keeps its timer, also when a copy that was queued already leaves meanwhile.
+
+Validation: go vet ./..., go test -race ./... (all packages), and the challenge scenarios typical and
+failover with the race detector: ok, no race (go1.27.5, Linux amd64). Not run: a phone, a real
+resolver, a real network in Iran.
+
+The side that sends the data has to have the fix: a node for downloads, the client for uploads.
+Either one can be updated first.
+
+Seen and left alone: on a throttled path (1.7 s each way) a close arrives 3.4-3.5 s after the last
+byte, because it is only sent once all data are acknowledged. Sending the end with the last data
+would need a change of the protocol that both sides negotiate.
+
 ## Active handoff - 2026-11-20 - Claude - client: an idle tunnel goes quiet (no 100 ms polling, far fewer wakeups)
 
 Branch claude/nifty-galileo-23rwag on top of b0c5b82 (internal/arq/arq.go, internal/client/
