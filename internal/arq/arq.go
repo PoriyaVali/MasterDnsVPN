@@ -2607,35 +2607,50 @@ func (a *ARQ) checkRetransmits() {
 			packetType = uint8(Enums.PACKET_STREAM_RESEND)
 		}
 
+		// ⚠️ Noted before the push: the packet can leave the queue before
+		// PushTXPacket returns, and what NoteTXPacketDequeued notes then has to
+		// stay. Noted afterwards, the packet counted as still queued and was
+		// never repeated again. If it or its ACK was lost, the stream did not
+		// drain, and its end reached the peer with the drain timeout, two minutes
+		// after the last byte: at 20% loss in 4 of 176 downloads of 256 KiB, all
+		// on a busy machine.
+		a.mu.Lock()
+		info, exists := a.sndBuf[j.sn]
+		if !exists {
+			a.mu.Unlock()
+			continue // acknowledged in the meantime
+		}
+		before := *info
+		dataFloor := a.currentDataBaseRTO()
+		// Back off from the timer that just expired, not the one the
+		// packet was queued with.
+		expired := dataTimerRTO(info, dataFloor)
+		info.LastSentAt = now
+		info.Dispatched = false
+		info.Retries++
+		info.SampleEligible = false
+		grownRTO := time.Duration(float64(expired) * dataRetransmitRTOGrowthFactor)
+		maxRTO := a.maxRTO
+		if draining && maxRTO > drainRTOCap {
+			maxRTO = drainRTOCap
+		}
+		info.CurrentRTO = clampDuration(grownRTO, dataFloor, maxRTO)
+		a.mu.Unlock()
+
 		ok := a.enqueuer.PushTXPacket(
 			priority,
 			packetType,
 			j.sn, 0, 0, j.compressionType, 0, j.data,
 		)
 		if !ok {
-			a.noteDrainQueueFailure(now)
-			continue
-		}
-
-		a.mu.Lock()
-		info, exists := a.sndBuf[j.sn]
-		if exists {
-			dataFloor := a.currentDataBaseRTO()
-			// Back off from the timer that just expired, not the one the
-			// packet was queued with.
-			expired := dataTimerRTO(info, dataFloor)
-			info.LastSentAt = now
-			info.Dispatched = false
-			info.Retries++
-			info.SampleEligible = false
-			grownRTO := time.Duration(float64(expired) * dataRetransmitRTOGrowthFactor)
-			maxRTO := a.maxRTO
-			if draining && maxRTO > drainRTOCap {
-				maxRTO = drainRTOCap
+			a.mu.Lock()
+			if !info.Dispatched { // unless a copy that was queued already has just left
+				info.Dispatched, info.LastSentAt = before.Dispatched, before.LastSentAt
 			}
-			info.CurrentRTO = clampDuration(grownRTO, dataFloor, maxRTO)
+			info.Retries, info.CurrentRTO, info.SampleEligible = before.Retries, before.CurrentRTO, before.SampleEligible
+			a.mu.Unlock()
+			a.noteDrainQueueFailure(now)
 		}
-		a.mu.Unlock()
 	}
 
 	if a.enableControlReliability {
