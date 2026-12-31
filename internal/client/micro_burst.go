@@ -38,6 +38,7 @@ type BurstProbeResult struct {
 	MaxRTT              time.Duration
 	DownloadMTUBytes    int
 	Qualified           bool
+	qualityLimited      bool // Completed with valid replies, failed only a performance threshold.
 	RejectReason        string
 }
 
@@ -308,9 +309,11 @@ func (c *Client) sendPipelinedMicroBurst(
 		result.RejectReason = "no responses received"
 	} else if result.LossRatio > maxLossAllowed {
 		result.Qualified = false
+		result.qualityLimited = true
 		result.RejectReason = fmt.Sprintf("excessive burst loss: %.1f%% > %.1f%%", result.LossRatio*100, maxLossAllowed*100)
 	} else if !result.RateLimited && c.cfg.MinBurstThroughputKBps > 0 && result.BurstThroughputKBps < c.cfg.MinBurstThroughputKBps {
 		result.Qualified = false
+		result.qualityLimited = true
 		result.RejectReason = fmt.Sprintf("low throughput: %.1f KB/s < %.1f KB/s", result.BurstThroughputKBps, c.cfg.MinBurstThroughputKBps)
 	} else {
 		result.Qualified = true

@@ -1656,8 +1656,20 @@ func (a *ARQ) retransmitLoop() {
 // Data Plane
 // ---------------------------------------------------------------------
 
-// ReceiveData handles inbound STREAM_DATA and emit STREAM_DATA_ACK.
+// ReceiveData queues inbound STREAM_DATA for processing by the receiver.
 func (a *ARQ) ReceiveData(sn uint16, data []byte) bool {
+	return a.receiveData(sn, data, false)
+}
+
+// ReceiveDataForReply lets a server return the ACK in the DNS response to
+// the data itself. Waiting for rxLoop can spend this response on a PONG
+// and then spend the next poll on the ACK instead of the application reply.
+// Local socket writes always stay on writeLoop.
+func (a *ARQ) ReceiveDataForReply(sn uint16, data []byte) bool {
+	return a.receiveData(sn, data, true)
+}
+
+func (a *ARQ) receiveData(sn uint16, data []byte, replying bool) bool {
 	a.mu.Lock()
 	if a.closed || a.rstReceived || a.rstSent {
 		a.mu.Unlock()
@@ -1678,10 +1690,17 @@ func (a *ARQ) ReceiveData(sn uint16, data []byte) bool {
 		return false
 	}
 
+	// Only bypass the queue for the next expected sequence on an
+	// empty receiver. Backlogs and gaps keep their usual ordering.
+	inline := replying && sn == a.rcvNxt && a.pendingInbound == 0 && len(a.rcvBuf) == 0
 	a.pendingInbound++
 	a.mu.Unlock()
 
 	safeData := append([]byte(nil), data...)
+	if inline {
+		a.processReceivedData(sn, safeData)
+		return true
+	}
 
 	if a.rxQueue.push(rxPayload{sn: sn, data: safeData}) {
 		return true

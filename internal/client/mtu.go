@@ -436,16 +436,19 @@ func (c *Client) newDiscoveryConfig() DiscoveryConfig {
 			c.appendMTUSuccessLine(&conn)
 		},
 		EarlyReadyMin:   patientScanBelow,
-		EarlyReadyGrace: earlyReadyGrace(c.mtuProbeTimeout()),
+		EarlyReadyGrace: earlyReadyGrace(totalUnique, c.mtuProbeTimeout()),
 	}
 }
 
-// earlyReadyGrace is how long startup waits for the remaining resolvers once
-// patientScanBelow have passed the MTU test: two probe timeouts, so a lossy
-// resolver gets its retry, but not the 10-20 s a resolver with a 1-2 s round
-// trip needs for its MTU search, or the retries of a list of dead ones
-// (server/challenge_test.go: mixed 21 s, biglist 18 s before).
-func earlyReadyGrace(probeTimeout time.Duration) time.Duration {
+// With a short list, losing even one candidate to a cancelled MTU retry
+// can leave too few paths after burst qualification, forcing a second scan.
+// On larger lists defer stragglers to background coverage. DiscoveryEngine
+// still waits at least as long as the first three distinct paths took, and
+// only ends FastStart if enough paths pass qualification.
+func earlyReadyGrace(endpoints int, probeTimeout time.Duration) time.Duration {
+	if endpoints >= patientScanEnough {
+		return 500 * time.Millisecond
+	}
 	if grace := 2 * probeTimeout; grace > 3*time.Second {
 		return grace
 	}
@@ -565,6 +568,13 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 		activeConns = c.balancer.ActiveConnections()
 	} else if pool != nil {
 		activeConns = pool.ActiveResolvers()
+	}
+
+	if len(activeConns) == 0 && pool != nil {
+		activeConns = pool.reservePaths(time.Now())
+		if len(activeConns) > 0 && c.log != nil {
+			c.log.Warnf("<yellow>Starting with %d verified reserve paths below burst quality thresholds</yellow>", len(activeConns))
+		}
 	}
 
 	validConns, minUpload, minDownload, minUploadChars := c.optimizeMTUResolvers(activeConns)

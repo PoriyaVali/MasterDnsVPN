@@ -85,6 +85,7 @@ type Client struct {
 	initStateMu        sync.Mutex
 	sessionInitReady   bool
 	sessionInitBase64  bool
+	initTryReserve     bool
 	sessionInitPayload []byte
 	sessionInitVerify  [4]byte
 	// Keys the pending SESSION_INIT will be sealed under if the node accepts

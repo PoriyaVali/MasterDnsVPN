@@ -417,9 +417,7 @@ func (e *DiscoveryEngine) Run(ctx context.Context, candidateSets ...[]Connection
 	}
 
 	if e.pool.ActiveCount() == 0 {
-		if e.log != nil {
-			e.log.Errorf("<red>No valid connections found after MTU testing!</red>")
-		}
+		// The client can still try patient probes or verified reserve paths.
 		return ErrNoValidConnections
 	}
 

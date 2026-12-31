@@ -110,3 +110,12 @@ func TestBurstTimeoutFollowsResolveTime(t *testing.T) {
 		}
 	}
 }
+
+func TestEarlyReadyGracePreservesShortListRetries(t *testing.T) {
+	if got := earlyReadyGrace(6, 2*time.Second); got != 4*time.Second {
+		t.Fatalf("only %v for a short list, want two probe timeouts", got)
+	}
+	if got := earlyReadyGrace(120, 1500*time.Millisecond); got > time.Second || got <= 0 {
+		t.Fatalf("long list grace = %v, expected a positive delay under a second", got)
+	}
+}

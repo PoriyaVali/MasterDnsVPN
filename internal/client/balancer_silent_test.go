@@ -123,3 +123,33 @@ func TestSilenceUsesTheMTURoundTripUntilLiveOnes(t *testing.T) {
 		t.Fatal("a resolver whose MTU test took 1.7 s is silent after 3 s")
 	}
 }
+
+func TestSilenceDuringBulkTransfer(t *testing.T) {
+	c := buildTestClientWithResolvers(config.ClientConfig{ResolverBalancingStrategy: BalancingCommonScore}, "fast", "slow", "live")
+	now := time.Now()
+	for i, key := range []string{"fast", "slow"} {
+		ip := []string{"192.0.2.1", "192.0.2.2"}[i]
+		feed(t, c, key, ip, []time.Duration{60 * time.Millisecond, 600 * time.Millisecond}[i], 20, 0)
+		sendSilentQueries(c, key, ip, now.Add(-900*time.Millisecond), 40)
+	}
+	stats := c.balancer.statsForKey("fast")
+	if stats.silentAt(now.Add(-500*time.Millisecond), 0) {
+		t.Fatal("a short burst is not an outage")
+	}
+	if !stats.silentAt(now, 0) || c.balancer.statsForKey("slow").silentAt(now, 0) {
+		t.Fatal("only the previously fast resolver should be silent")
+	}
+	if stats.silentAt(now, 500*time.Millisecond) {
+		t.Fatal("must still respect the MTU RTT")
+	}
+	// A silent resolver remains eligible for probes, but not regular copies.
+	active := c.balancer.ActiveConnections()
+	answering, probes := c.balancer.answeringResolvers(active, now)
+	if len(answering) != 2 || len(probes) != 1 || probes[0].Key != "fast" {
+		t.Fatalf("answering %v, probes %v", selectedKeys(answering), selectedKeys(probes))
+	}
+	_, probes = c.balancer.answeringResolvers(active, now.Add(100*time.Millisecond))
+	if len(probes) != 0 {
+		t.Fatal("sent a second probe too early")
+	}
+}

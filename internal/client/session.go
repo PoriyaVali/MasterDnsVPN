@@ -55,6 +55,12 @@ func (c *Client) InitializeSession(maxAttempts int) error {
 		} else if errors.Is(err, ErrNoValidConnections) || errors.Is(err, ErrSessionInitBusy) {
 			return err
 		}
+		// Session setup uses separate sockets, so a failed init does not
+		// contribute to the runtime silence counters. Alternate the existing
+		// retries with a reserve round, keeping the same signed payload.
+		c.initStateMu.Lock()
+		c.initTryReserve = !c.initTryReserve
+		c.initStateMu.Unlock()
 	}
 
 	c.noteV2InitRoundFailed()
@@ -558,7 +564,13 @@ func (c *Client) nextSessionInitAttempt() (Connection, []byte, [4]byte, *session
 		c.sessionInitCursor = 0
 	}
 
-	active := c.balancer.ActiveConnections()
+	var active []Connection
+	if c.initTryReserve && c.balancer != nil {
+		active = c.balancer.pool.reservePaths(time.Now())
+	}
+	if len(active) == 0 && c.balancer != nil {
+		active = c.balancer.availableResolvers()
+	}
 	if len(active) == 0 {
 		return Connection{}, nil, empty, nil, ErrNoValidConnections
 	}
@@ -595,6 +607,7 @@ func (c *Client) resetSessionInitStateLocked() {
 	c.sessionInitKeys = nil
 	c.sessionInitBase64 = false
 	c.sessionInitReady = false
+	c.initTryReserve = false
 	c.sessionInitCursor = 0
 }
 

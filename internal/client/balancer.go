@@ -10,10 +10,10 @@
 package client
 
 import (
+	"cmp"
 	"encoding/binary"
-	"math"
 	"net"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +94,8 @@ type Balancer struct {
 	strategy         int
 	strategyMu       sync.RWMutex // Holds one strategy stable across an entire selection.
 	rrCounter        atomic.Uint64
+	reserveProbeAt   atomic.Int64
+	reserveProbeRR   atomic.Uint64
 	totalPacketsSent atomic.Uint64
 	rngState         atomic.Uint64
 	nextPendingSweep atomic.Int64
@@ -122,7 +124,6 @@ type Balancer struct {
 type connectionStats struct {
 	observationMu sync.Mutex
 	observations  CandidateObservationInput
-	liveRTTSum    time.Duration
 	liveRTTCount  uint64
 
 	sent            atomic.Uint64
@@ -1037,7 +1038,7 @@ func (b *Balancer) GetBestConnection() (Connection, bool) {
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
+	active := b.availableResolvers()
 	if len(active) == 0 {
 		return Connection{}, false
 	}
@@ -1074,7 +1075,7 @@ func (b *Balancer) GetBestConnectionExcluding(excludeKey string) (Connection, bo
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
+	active := b.availableResolvers()
 	if len(active) == 0 {
 		return Connection{}, false
 	}
@@ -1731,7 +1732,7 @@ func (b *Balancer) GetUniqueConnections(requiredCount int) []Connection {
 	}
 	b.strategyMu.RLock()
 	defer b.strategyMu.RUnlock()
-	active, _ := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
+	active := b.availableResolvers()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.getUniqueConnectionsLocked(active, requiredCount)
@@ -1839,15 +1840,7 @@ func filterDistinctEndpoints(conns []Connection, maxCount int) []Connection {
 	if len(conns) == 0 || maxCount <= 0 {
 		return nil
 	}
-	distinctEndpoints := make(map[EndpointKey]struct{})
-	for _, conn := range conns {
-		distinctEndpoints[conn.EndpointKey()] = struct{}{}
-	}
-	targetCount := maxCount
-	if targetCount > len(distinctEndpoints) {
-		targetCount = len(distinctEndpoints)
-	}
-
+	targetCount := min(maxCount, len(conns))
 	selected := make([]Connection, 0, targetCount)
 	seen := make(map[EndpointKey]struct{}, targetCount)
 	for _, conn := range conns {
@@ -1898,39 +1891,66 @@ func (b *Balancer) commonScoreBestConnectionExcludingLocked(active []Connection,
 	return ordered[bestIndex], true
 }
 
+// rankTargets scores each path once. A pull needs only a running winner.
+// For duplicated packets sort small indices instead of rotating, sorting
+// and copying the entire set of Connection structs for every packet.
+func rankTargets[S uint64 | float64](active []Connection, start, count int, score func(Connection) S, compare func(S, S) int) []Connection {
+	if count == 1 {
+		best := start
+		bestScore := score(active[start])
+		for i := 1; i < len(active); i++ {
+			idx := (start + i) % len(active)
+			if v := score(active[idx]); compare(v, bestScore) < 0 {
+				best, bestScore = idx, v
+			}
+		}
+		return []Connection{active[best]}
+	}
+
+	type rank struct {
+		index int
+		value S
+	}
+	var scratch [32]rank
+	ranks := scratch[:0]
+	if len(active) > len(scratch) {
+		ranks = make([]rank, 0, len(active))
+	}
+	for i := range active {
+		idx := (start + i) % len(active)
+		ranks = append(ranks, rank{idx, score(active[idx])})
+	}
+	// Equal scores keep round-robin order. Only the best domain for
+	// each physical endpoint may consume a copy.
+	slices.SortStableFunc(ranks, func(a, b rank) int { return compare(a.value, b.value) })
+	selected := make([]Connection, 0, count)
+	seen := make(map[EndpointKey]struct{})
+	for _, r := range ranks {
+		conn := active[r.index]
+		ep := conn.EndpointKey()
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		selected = append(selected, conn)
+		if len(selected) == count {
+			break
+		}
+	}
+	return selected
+}
+
 func (b *Balancer) selectCommonScoreLocked(active []Connection, count int) []Connection {
-	n := len(active)
-	if count <= 0 || n == 0 {
+	if count <= 0 || len(active) == 0 {
 		return nil
 	}
-
-	ordered := b.rotatedActiveConnections(active, 1)
-
-	type scoredConn struct {
-		conn  Connection
-		score float64
-	}
-	scored := make([]scoredConn, n)
-	for i, conn := range ordered {
-		scored[i] = scoredConn{
-			conn:  conn,
-			score: b.scoreForConnectionLocked(conn),
+	start := roundRobinStartIndex(b.rrCounter.Add(1)-1, len(active))
+	return rankTargets(active, start, count, b.scoreForConnectionLocked, func(a, b float64) int {
+		if d := a - b; d >= -1e-9 && d <= 1e-9 {
+			return 0
 		}
-	}
-
-	sort.SliceStable(scored, func(i, j int) bool {
-		diff := scored[i].score - scored[j].score
-		if math.Abs(diff) > 1e-9 {
-			return diff > 0 // higher score first
-		}
-		return false // preserve rotated order for ties
+		return cmp.Compare(b, a)
 	})
-
-	sortedConns := make([]Connection, n)
-	for i := range scored {
-		sortedConns[i] = scored[i].conn
-	}
-	return filterDistinctEndpoints(sortedConns, count)
 }
 
 func (b *Balancer) selectRoundRobinLocked(active []Connection, count int) []Connection {
@@ -1976,34 +1996,8 @@ func (b *Balancer) selectLowestScoreLocked(active []Connection, count int, score
 	if count <= 0 || n == 0 {
 		return nil
 	}
-	if count == 1 {
-		conn, ok := b.bestScoredConnectionLocked(active, scorer)
-		if ok {
-			return []Connection{conn}
-		}
-		return nil
-	}
-
-	type scoredConn struct {
-		conn  Connection
-		score uint64
-	}
-
-	ordered := b.rotatedActiveConnections(active, count)
-	scored := make([]scoredConn, n)
-	for i, conn := range ordered {
-		scored[i] = scoredConn{conn: conn, score: scorer(conn)}
-	}
-
-	sort.SliceStable(scored, func(i, j int) bool {
-		return scored[i].score < scored[j].score
-	})
-
-	sortedConns := make([]Connection, n)
-	for i := range scored {
-		sortedConns[i] = scored[i].conn
-	}
-	return filterDistinctEndpoints(sortedConns, count)
+	start := roundRobinStartIndex(b.rrCounter.Add(uint64(count))-uint64(count), n)
+	return rankTargets(active, start, count, scorer, cmp.Compare[uint64])
 }
 
 func (b *Balancer) bestScoredConnectionLocked(active []Connection, scorer func(conn Connection) uint64) (Connection, bool) {
@@ -2486,7 +2480,7 @@ func (s *connectionStats) resetObservations() {
 	s.observationMu.Lock()
 	defer s.observationMu.Unlock()
 	s.observations = CandidateObservationInput{}
-	s.liveRTTSum, s.liveRTTCount = 0, 0
+	s.liveRTTCount = 0
 }
 
 func (s *connectionStats) observeSend(now time.Time) {
@@ -2504,13 +2498,19 @@ func (s *connectionStats) observeSuccess(rtt time.Duration, now time.Time) {
 	s.observationMu.Lock()
 	defer s.observationMu.Unlock()
 	if rtt > 0 {
-		s.liveRTTSum += rtt
-		s.liveRTTCount++
-		if s.liveRTTCount > connectionStatsHalfLifeThreshold {
-			s.liveRTTSum /= 2
-			s.liveRTTCount /= 2
+		// Keep the explicit strategies' aggregate counters separate. For
+		// the common score, a long download must not bury a change in RTT
+		// under hundreds of old samples. Start with a running mean, then
+		// smooth new replies with weight 1/16. Limit the effect of one
+		// delayed reply on an established path to at most 3/16.
+		const window = 16
+		prev := s.observations.LiveRTT
+		if s.liveRTTCount < window {
+			s.liveRTTCount++
+		} else if rtt/4 > prev {
+			rtt = 4 * prev
 		}
-		s.observations.LiveRTT = s.liveRTTSum / time.Duration(s.liveRTTCount)
+		s.observations.LiveRTT = prev + (rtt-prev)/time.Duration(s.liveRTTCount)
 		s.observations.LiveRTTAt = now
 	}
 }

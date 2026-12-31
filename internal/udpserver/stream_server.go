@@ -74,7 +74,7 @@ func (s *Stream_server) enqueueInboundData(packetType uint8, sequenceNum uint16,
 		return false
 	}
 
-	return s.ARQ.ReceiveData(sequenceNum, payload)
+	return s.ARQ.ReceiveDataForReply(sequenceNum, payload)
 }
 
 // PushTXPacket implements arq.PacketEnqueuer.

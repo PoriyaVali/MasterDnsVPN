@@ -202,6 +202,13 @@ func EvaluateCandidateObservation(obs CandidateObservationInput) ResolverEvaluat
 		}
 
 		effectiveThroughput := speedKBps * (1.0 - lossRatio)
+		// A startup burst measures bytes per round trip at the time of
+		// qualification. If live RTT more than doubles, discount that
+		// stale advantage in the ranking only. Keep the measured value
+		// for diagnostics and never extrapolate a speed increase.
+		if isMeasured && rttSource == SourceLiveTraffic && obs.QualificationRTT > 0 && rtt/2 > obs.QualificationRTT {
+			effectiveThroughput *= 2 * float64(obs.QualificationRTT) / float64(rtt)
+		}
 		if math.IsNaN(effectiveThroughput) || effectiveThroughput < 0.0 {
 			effectiveThroughput = 0.0
 		}

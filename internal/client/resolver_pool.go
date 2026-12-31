@@ -17,7 +17,7 @@ import (
 	"masterdnsvpn-go/internal/logger"
 )
 
-// CandidateState represents the five authoritative finite state machine states
+// CandidateState represents the lifecycle states
 // that any resolver-domain path candidate can occupy.
 type CandidateState int
 
@@ -27,6 +27,7 @@ const (
 	StateActive
 	StateStandby
 	StateRejected
+	StateReserve // MTU verified, usable only when the normal paths stop answering.
 
 	// Backward-compatibility aliases
 	StateInactive   = StateUntested
@@ -45,6 +46,8 @@ func (s CandidateState) String() string {
 		return "Standby"
 	case StateRejected:
 		return "Rejected"
+	case StateReserve:
+		return "Reserve"
 	default:
 		return "Unknown"
 	}
@@ -54,7 +57,7 @@ func (s CandidateState) String() string {
 type poolCandidate struct {
 	conn                Connection
 	state               CandidateState
-	wasStandby          bool
+	beforeCheck         CandidateState // Only used while checking.
 	stats               *connectionStats
 	burstThroughputKBps float64
 	mtuObservedAt       time.Time
@@ -90,6 +93,7 @@ type ResolverPool struct {
 	indexByKey  map[string]int
 	activeIDs   []int
 	inactiveIDs []int
+	reserves    reserveSelection
 
 	healthRRCounter         atomic.Uint64
 	recoveryFairnessCounter atomic.Uint64
@@ -141,6 +145,7 @@ func (p *ResolverPool) SetConnections(connections []*Connection) {
 	p.activeIDs = make([]int, 0, size)
 	p.inactiveIDs = make([]int, 0, size)
 	p.optionalReplacements = 0
+	p.reserves = reserveSelection{}
 
 	for _, conn := range connections {
 		if conn == nil || conn.Key == "" {
@@ -218,6 +223,7 @@ func (p *ResolverPool) SetSessionMTU(uploadMTU, downloadMTU int) {
 	defer p.mu.Unlock()
 	p.syncedUploadMTU = uploadMTU
 	p.syncedDownloadMTU = downloadMTU
+	p.reserves.refreshAt = time.Time{}
 }
 
 // SessionMTU returns the configured session upload and download MTU.
@@ -238,6 +244,7 @@ func (p *ResolverPool) SetMaxActive(maxActive int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.maxActive = maxActive
+	p.reserves.refreshAt = time.Time{}
 }
 
 // MaxActive returns the maximum active path limit.
@@ -384,7 +391,7 @@ func (p *ResolverPool) AcquireCandidateForChecking(key string) (Connection, bool
 	if cand.state == StateChecking || cand.state == StateActive {
 		return Connection{}, false
 	}
-	cand.wasStandby = (cand.state == StateStandby)
+	cand.beforeCheck = cand.state
 	cand.state = StateChecking
 	p.checkGeneration++
 	cand.conn.checkGeneration = p.checkGeneration
@@ -395,8 +402,7 @@ func (p *ResolverPool) AcquireCandidateForChecking(key string) (Connection, bool
 
 // CancelChecking handles interrupted or cancelled qualification work.
 // Interrupted initial work returns to StateUntested.
-// An interrupted recheck restores StateStandby only if it remains valid for the current Session;
-// otherwise it becomes StateRejected.
+// An interrupted recheck restores a standby or reserve only if it still fits the session.
 func (p *ResolverPool) CancelChecking(lease Connection) {
 	if p == nil {
 		return
@@ -412,14 +418,17 @@ func (p *ResolverPool) CancelChecking(lease Connection) {
 	if !p.matchesCheckingLeaseLocked(cand, lease) {
 		return
 	}
-	if cand.wasStandby && p.supportsSessionMTULocked(cand.conn) {
-		cand.state = StateStandby
-	} else if cand.wasStandby {
+	p.restoreAfterCheckLocked(cand, StateUntested)
+}
+
+func (p *ResolverPool) restoreAfterCheckLocked(cand *poolCandidate, fallback CandidateState) {
+	cand.state = fallback
+	if cand.beforeCheck == StateStandby || cand.beforeCheck == StateReserve {
 		cand.state = StateRejected
-	} else {
-		cand.state = StateUntested
+		if p.supportsSessionMTULocked(cand.conn) {
+			cand.state = cand.beforeCheck
+		}
 	}
-	cand.wasStandby = false
 	p.syncConnectionFlagsLocked(cand)
 }
 
@@ -478,7 +487,6 @@ func (p *ResolverPool) commitCandidateOutcome(lease Connection, qualified bool, 
 		return false
 	}
 
-	cand.wasStandby = false
 	cand.initialAttemptDone = true
 	if qualified {
 		cand.failStreak = 0
@@ -704,7 +712,6 @@ func (p *ResolverPool) ApplyMTUProbeResult(key string, uploadBytes int, uploadCh
 		ResolveTime:   resolveTime,
 	})
 	wasValid := cand.conn.IsValid
-	cand.wasStandby = false
 	if active {
 		cand.failStreak = 0
 		cand.state = StateActive
@@ -749,10 +756,10 @@ func (p *ResolverPool) AdmitStartupBatch(results []QualifiedResolver) {
 			continue
 		}
 		cand.initialAttemptDone = true
-		cand.wasStandby = false
 		if !result.BurstResult.Qualified || !p.supportsSessionMTULocked(cand.conn) {
 			cand.failStreak++
 			cand.state = StateRejected
+			p.keepReserveLocked(cand, &result.BurstResult)
 		} else {
 			burst := result.BurstResult
 			cand.stats.seedBurst(burst.SentCount, burst.ReceivedCount, burst.AverageRTT)
@@ -802,12 +809,15 @@ func (p *ResolverPool) FinalizeFastStart(qualifiedKeys map[string]struct{}, targ
 }
 
 func (p *ResolverPool) isCandidateEligibleForRecoveryLocked(cand *poolCandidate, now time.Time, minInterval time.Duration) bool {
-	if cand.state != StateStandby && cand.state != StateRejected {
+	if cand.state != StateStandby && cand.state != StateRejected && cand.state != StateReserve {
 		return false
 	}
 
 	backoff := minInterval
-	if cand.state == StateRejected {
+	if cand.state != StateRejected && p.usingReserveLocked(cand, now) {
+		return false
+	}
+	if cand.state == StateRejected || cand.state == StateReserve {
 		mult := 1
 		if cand.failStreak > 1 {
 			shift := min(cand.failStreak-1, 8)
@@ -826,7 +836,7 @@ func (p *ResolverPool) isCandidateEligibleForRecoveryLocked(cand *poolCandidate,
 }
 
 func (p *ResolverPool) leaseCandidateForRecheckLocked(cand *poolCandidate, now time.Time) (Connection, bool) {
-	cand.wasStandby = (cand.state == StateStandby)
+	cand.beforeCheck = cand.state
 	cand.conn.LastHealthCheckAt = now
 	cand.state = StateChecking
 	p.checkGeneration++
@@ -962,18 +972,11 @@ func (p *ResolverPool) ReleaseRecheck(lease Connection) {
 	if !p.matchesCheckingLeaseLocked(cand, lease) {
 		return
 	}
-	effectiveStandby := cand.wasStandby
-	if effectiveStandby && p.supportsSessionMTULocked(cand.conn) {
-		cand.state = StateStandby
-	} else if effectiveStandby {
-		cand.state = StateRejected
-	} else if cand.initialAttemptDone {
-		cand.state = StateRejected
-	} else {
-		cand.state = StateUntested
+	fallback := StateUntested
+	if cand.initialAttemptDone {
+		fallback = StateRejected
 	}
-	cand.wasStandby = false
-	p.syncConnectionFlagsLocked(cand)
+	p.restoreAfterCheckLocked(cand, fallback)
 }
 
 func (p *ResolverPool) endpointKey(conn Connection) EndpointKey {
@@ -997,7 +1000,6 @@ func (p *ResolverPool) CompleteRecheck(result ResolverRecheckResult) (Connection
 		p.mu.Unlock()
 		return Connection{}, false
 	}
-	cand.wasStandby = false
 	cand.initialAttemptDone = true
 	if result.MTUVerified {
 		cand.conn.UploadMTUBytes = result.Connection.UploadMTUBytes
@@ -1024,10 +1026,13 @@ func (p *ResolverPool) CompleteRecheck(result ResolverRecheckResult) (Connection
 				cand.burstObservedAt = time.Now()
 			}
 		}
+		p.setConnectionValidityLocked(cand.conn.Key, true)
 	} else {
 		cand.failStreak++
+		if !result.MTUVerified || !p.keepReserveLocked(cand, result.Burst) {
+			p.setConnectionValidityLocked(cand.conn.Key, false)
+		}
 	}
-	p.setConnectionValidityLocked(cand.conn.Key, qualified)
 	p.syncConnectionFlagsLocked(cand)
 	retConn := cand.conn
 
@@ -1482,7 +1487,6 @@ func (p *ResolverPool) transitionCandidateStateLocked(idx int, targetState Candi
 	cand := &p.candidates[idx]
 	if targetState == StateRejected {
 		cand.state = StateRejected
-		cand.wasStandby = false
 		p.syncConnectionFlagsLocked(cand)
 		p.removeActiveIndexLocked(idx)
 		p.addInactiveIndexLocked(idx)
@@ -1498,7 +1502,6 @@ func (p *ResolverPool) transitionCandidateStateLocked(idx int, targetState Candi
 	for _, activeIdx := range p.activeIDs {
 		if activeIdx == idx {
 			cand.state = StateActive
-			cand.wasStandby = false
 			p.syncConnectionFlagsLocked(cand)
 			return
 		}
@@ -1594,7 +1597,6 @@ func (p *ResolverPool) transitionCandidateStateLocked(idx int, targetState Candi
 
 		// Candidate does not beat Active Paths -> Place in Standby status
 		cand.state = StateStandby
-		cand.wasStandby = false
 		p.syncConnectionFlagsLocked(cand)
 		p.addInactiveIndexLocked(idx)
 		p.removeActiveIndexLocked(idx)
@@ -1607,7 +1609,6 @@ func (p *ResolverPool) transitionCandidateStateLocked(idx int, targetState Candi
 
 	// Active pool has available capacity -> Add to activeIDs (Vacancy Filling)
 	cand.state = StateActive
-	cand.wasStandby = false
 	p.syncConnectionFlagsLocked(cand)
 	p.removeInactiveIndexLocked(idx)
 	p.addActiveIndexLocked(idx)
@@ -1679,13 +1680,11 @@ func (p *ResolverPool) removeInactiveIndexLocked(idx int) {
 func (p *ResolverPool) replaceActiveLocked(incoming, outgoing, activePos int) {
 	demoted := &p.candidates[outgoing]
 	demoted.state = StateStandby
-	demoted.wasStandby = false
 	p.syncConnectionFlagsLocked(demoted)
 	p.activeIDs[activePos] = incoming
 	p.addInactiveIndexLocked(outgoing)
 	p.removeInactiveIndexLocked(incoming)
 	promoted := &p.candidates[incoming]
 	promoted.state = StateActive
-	promoted.wasStandby = false
 	p.syncConnectionFlagsLocked(promoted)
 }

@@ -414,6 +414,9 @@ func TestDiscoveryEngine_UDPQualificationRankingAndSelection(t *testing.T) {
 				}
 				active := client.resolverPool.ActiveResolvers()
 				wantQualified := maxLoss > 0
+				if !wantQualified && len(client.resolverPool.reservePaths(time.Now())) != 1 {
+					t.Fatal("partial loss should retain a verified reserve")
+				}
 				if ranked[0].BurstResult.Qualified != wantQualified || (len(active) == 1) != wantQualified {
 					t.Fatalf("loss threshold %.2f: result=%+v active=%d", maxLoss, ranked[0].BurstResult, len(active))
 				}
@@ -421,8 +424,8 @@ func TestDiscoveryEngine_UDPQualificationRankingAndSelection(t *testing.T) {
 		}
 	})
 
-	// Subtest 2: Fallback Elimination when zero candidates qualify
-	t.Run("FallbackEliminationOnZeroQualified", func(t *testing.T) {
+	// A throughput cutoff excludes slow responders from normal active duty.
+	t.Run("ThroughputLimitedReserves", func(t *testing.T) {
 		cfgStrict := cfg
 		// Set impossibly high min throughput requirement so none qualify
 		cfgStrict.MinBurstThroughputKBps = 100000.0
@@ -433,6 +436,9 @@ func TestDiscoveryEngine_UDPQualificationRankingAndSelection(t *testing.T) {
 
 		newEngine(cStrict).runMicroBurstQualification(context.Background(), checkingCandidatesForTest(cStrict.resolverPool, conns, cStrict.syncedUploadMTU, cStrict.syncedDownloadMTU))
 		activeStrict := cStrict.resolverPool.ActiveResolvers()
+		if len(cStrict.resolverPool.reservePaths(time.Now())) == 0 {
+			t.Fatal("throughput-limited responders should remain available in an outage")
+		}
 		if len(activeStrict) != 0 {
 			t.Fatalf("expected 0 active connections when none qualify, got %d", len(activeStrict))
 		}
@@ -560,7 +566,7 @@ func TestStartupQualificationRejectsMalformedBurst(t *testing.T) {
 			}
 			defer transport.conn.Close()
 			result := c.sendPipelinedMicroBurst(context.Background(), Connection{Domain: "example.com"}, transport, 2, 500, 100, 100*time.Millisecond)
-			if result.Qualified || result.ReceivedCount != 0 || result.TotalBytesRx != 0 {
+			if result.Qualified || result.qualityLimited || result.ReceivedCount != 0 || result.TotalBytesRx != 0 {
 				t.Fatalf("malformed replies counted: %+v", result)
 			}
 		})
