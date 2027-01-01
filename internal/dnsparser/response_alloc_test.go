@@ -75,3 +75,113 @@ func TestBuildVPNResponsePacketAllocations(t *testing.T) {
 		t.Logf("base=%v: %.0f allocations per answer", base, allocs)
 	}
 }
+
+func TestBuildSealedVPNResponsePacketQ0IntoParityAndAllocs(t *testing.T) {
+	query, err := BuildTXTQuestionPacket("ab12.cd34.v.example.com", Enums.DNS_RECORD_TYPE_TXT, 1232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := bytes.Repeat([]byte{0x5A}, 220)
+	dst := make([]byte, 0, 1536)
+	for _, base := range []bool{false, true} {
+		want, err := BuildSealedVPNResponsePacketInto(nil, query, "ab12.cd34.v.example.com", sealed, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := BuildSealedVPNResponsePacketQ0Into(dst[:0], query, sealed, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("base=%v: Q0 response differs from reference", base)
+		}
+		if !base {
+			if allocs := testing.AllocsPerRun(100, func() {
+				out, err := BuildSealedVPNResponsePacketQ0Into(dst[:0], query, sealed, false)
+				if err != nil || len(out) != len(want) {
+					t.Fatal("Q0 build failed")
+				}
+			}); allocs != 0 {
+				t.Fatalf("Q0 raw allocated %.2f times per run, want 0", allocs)
+			}
+		}
+	}
+}
+
+func TestParseDNSRequestWireParityAndAllocs(t *testing.T) {
+	query, err := BuildTXTQuestionPacket("ab12cd34.ef56gh78.v.example.com", Enums.DNS_RECORD_TYPE_TXT, 1232)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lite, err := ParseDNSRequestLite(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := ParseDNSRequestWire(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire.Header != lite.Header || wire.HasQuestion != lite.HasQuestion ||
+		wire.QuestionType != lite.FirstQuestion.Type ||
+		wire.QuestionClass != lite.FirstQuestion.Class ||
+		wire.QuestionEndOffset != lite.QuestionEndOffset {
+		t.Fatalf("wire mismatch: wire=%+v lite=%+v", wire, lite)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		w, err := ParseDNSRequestWire(query)
+		if err != nil || !w.HasQuestion {
+			t.Fatal("ParseDNSRequestWire failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("ParseDNSRequestWire allocated %.2f times per run, want 0", allocs)
+	}
+
+	// Verify compressed pointer name still parses and round-trips via ToLitePacket.
+	comp := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x01, 'a', 0x03, 'c', 'o', 'm', 0x00, 0x00, 0x10, 0x00, 0x01,
+		0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01,
+	}
+	liteComp, err := ParseDNSRequestLite(comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireComp, err := ParseDNSRequestWire(comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wireComp.QuestionEndOffset != liteComp.QuestionEndOffset {
+		t.Fatalf("multi-question end offset mismatch: got=%d want=%d", wireComp.QuestionEndOffset, liteComp.QuestionEndOffset)
+	}
+}
+
+func BenchmarkParseDNSRequestWire(b *testing.B) {
+	query, err := BuildTXTQuestionPacket("ab12cd34.ef56gh78.v.example.com", Enums.DNS_RECORD_TYPE_TXT, 1232)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := ParseDNSRequestWire(query); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkBuildSealedVPNResponseQ0Into(b *testing.B) {
+	query, err := BuildTXTQuestionPacket("ab12cd34.ef56gh78.v.example.com", Enums.DNS_RECORD_TYPE_TXT, 1232)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sealed := bytes.Repeat([]byte{0x5A}, 220)
+	dst := make([]byte, 0, 1536)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		out, err := BuildSealedVPNResponsePacketQ0Into(dst[:0], query, sealed, false)
+		if err != nil || len(out) == 0 {
+			b.Fatal(err)
+		}
+	}
+}

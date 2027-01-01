@@ -97,6 +97,110 @@ func ParseDNSRequestLite(data []byte) (LitePacket, error) {
 	return parsePacketLiteWithHeader(data, header)
 }
 
+// WireRequest describes the first question of a DNS request directly on the
+// wire buffer with zero heap allocations.
+type WireRequest struct {
+	Header            Header
+	HasQuestion       bool
+	QuestionType      uint16
+	QuestionClass     uint16
+	QuestionNameStart int
+	QuestionNameEnd   int // offset immediately after the name (root 0x00 or 2B pointer), before QTYPE/QCLASS
+	QuestionEndOffset int
+	NameHasPointer    bool
+}
+
+// ToLitePacket materializes the full LitePacket when a cold path needs text names.
+func (w WireRequest) ToLitePacket(data []byte) (LitePacket, error) {
+	return parsePacketLiteWithHeader(data, w.Header)
+}
+
+// ParseDNSRequestWire validates and extracts the first question of a DNS request
+// without allocating strings or question slices.
+func ParseDNSRequestWire(data []byte) (WireRequest, error) {
+	dataLen := len(data)
+	if dataLen < dnsHeaderSize {
+		return WireRequest{}, ErrPacketTooShort
+	}
+	header := parseHeader(data)
+	if !isLikelyDNSRequestHeader(header) {
+		return WireRequest{}, ErrNotDNSRequest
+	}
+	req := WireRequest{Header: header}
+	if header.QDCount == 0 {
+		req.QuestionEndOffset = dnsHeaderSize
+		return req, nil
+	}
+
+	offset := dnsHeaderSize
+	var (
+		jumped   bool
+		jumps    int
+		origNext = offset
+		wireLen  = 1
+	)
+	for {
+		if offset >= dataLen {
+			return WireRequest{}, ErrInvalidQuestion
+		}
+		length := int(data[offset])
+		if length == 0 {
+			offset++
+			if !jumped {
+				origNext = offset
+			}
+			break
+		}
+		if length >= 192 {
+			if offset+1 >= dataLen || jumps >= maxNameJumps {
+				return WireRequest{}, ErrInvalidQuestion
+			}
+			ptr := int(binary.BigEndian.Uint16(data[offset:offset+2]) & 0x3FFF)
+			if ptr < dnsHeaderSize || ptr >= offset || ptr >= dataLen {
+				return WireRequest{}, ErrInvalidQuestion
+			}
+			if !jumped {
+				origNext = offset + 2
+				jumped = true
+			}
+			offset = ptr
+			jumps++
+			continue
+		}
+		if length > 63 || wireLen+length+1 > maxNameWireLength {
+			return WireRequest{}, ErrInvalidQuestion
+		}
+		wireLen += length + 1
+		offset++
+		end := offset + length
+		if end > dataLen {
+			return WireRequest{}, ErrInvalidQuestion
+		}
+		offset = end
+	}
+
+	if origNext+4 > dataLen {
+		return WireRequest{}, ErrInvalidQuestion
+	}
+	req.HasQuestion = true
+	req.QuestionNameStart = dnsHeaderSize
+	req.QuestionNameEnd = origNext
+	req.QuestionType = binary.BigEndian.Uint16(data[origNext : origNext+2])
+	req.QuestionClass = binary.BigEndian.Uint16(data[origNext+2 : origNext+4])
+	req.NameHasPointer = jumped
+
+	endOffset := origNext + 4
+	if header.QDCount > 1 {
+		next, err := skipQuestions(data, endOffset, int(header.QDCount)-1)
+		if err != nil {
+			return WireRequest{}, ErrInvalidQuestion
+		}
+		endOffset = next
+	}
+	req.QuestionEndOffset = endOffset
+	return req, nil
+}
+
 // ParseDNSDatagramLite parses a complete, structurally plausible DNS request or
 // response. Unlike ParseDNSRequestLite, it validates every declared section and
 // rejects trailing data so callers can use success as a routing boundary.

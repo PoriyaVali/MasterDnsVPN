@@ -198,6 +198,9 @@ func (s *Server) readLoop(ctx context.Context, conn *net.UDPConn, reqCh chan<- *
 	if fallback := s.fallback; fallback != nil {
 		return s.readLoopWithFallback(ctx, conn, reqCh, readerID, fallback)
 	}
+	if handled, err := s.readLoopBatch(ctx, conn, reqCh, readerID); handled {
+		return err
+	}
 	for {
 		req := s.getRequest()
 		n, addr, err := conn.ReadFromUDPAddrPort(req.buf)
@@ -288,67 +291,176 @@ func (s *Server) readLoopWithFallback(ctx context.Context, conn *net.UDPConn, re
 	}
 }
 
+type workerScratch struct {
+	labelsBuf []byte
+	decodeBuf []byte
+	openBuf   []byte
+	frameBuf  []byte
+	sealBuf   []byte
+	packedBuf []byte
+	bundleBuf []byte
+}
+
+func newWorkerScratch() workerScratch {
+	return workerScratch{
+		labelsBuf: make([]byte, 0, 256),
+		decodeBuf: make([]byte, 0, 512),
+		openBuf:   make([]byte, 0, 512),
+		frameBuf:  make([]byte, 0, 2048),
+		sealBuf:   make([]byte, 0, 2048),
+		packedBuf: make([]byte, 0, 512),
+		bundleBuf: make([]byte, 0, 2048),
+	}
+}
+
 func (s *Server) dnsWorker(ctx context.Context, conn *net.UDPConn, reqCh <-chan *request, workerID int) {
-	// UDP writes finish using the response before the worker handles the next
-	// request. Larger replies can allocate as usual.
-	var udpResponse [1536]byte
+	// UDP writes finish using the responses before the worker handles the next
+	// batch. Larger replies can allocate as usual.
+	udpResponses := make([][2048]byte, serverUDPWriteBatchSize)
+	var reqBatch [serverUDPWriteBatchSize]*request
+	var writeItems [serverUDPWriteBatchSize]udpBatchItem
+	var batchWriter udpBatchWriter
+	ws := newWorkerScratch()
+
+	flushWrites := func(target *net.UDPConn, items []udpBatchItem) {
+		if target == nil || len(items) == 0 {
+			return
+		}
+		if len(items) == 1 {
+			if _, err := target.WriteToUDPAddrPort(items[0].packet, items[0].addr); err != nil {
+				s.log.Debugf(
+					"\U0001F4A5 <yellow>UDP Write Error, Worker: <cyan>%d</cyan>, Remote: <cyan>%v</cyan>, Error: <cyan>%v</cyan></yellow>",
+					workerID,
+					items[0].addr,
+					err,
+				)
+			}
+			return
+		}
+		sent, err := batchWriter.writeBatch(target, items)
+		if err != nil {
+			for i := sent; i < len(items); i++ {
+				if _, writeErr := target.WriteToUDPAddrPort(items[i].packet, items[i].addr); writeErr != nil {
+					s.log.Debugf(
+						"\U0001F4A5 <yellow>UDP Write Error, Worker: <cyan>%d</cyan>, Remote: <cyan>%v</cyan>, Error: <cyan>%v</cyan></yellow>",
+						workerID,
+						items[i].addr,
+						writeErr,
+					)
+				}
+			}
+		}
+	}
+
 	// Run closes the queue once the readers have stopped, which ends this
 	// loop. A plain receive, and a check of ctx that takes no lock, cost less
 	// per packet than a select on both: every worker locked ctx's channel
 	// each time it waited.
-	for req := range reqCh {
+	for {
+		req, ok := <-reqCh
+		if !ok {
+			return
+		}
+		reqBatch[0] = req
+		batchLen := 1
+		queueClosed := false
+		for batchLen < len(reqBatch) {
+			select {
+			case next, nextOK := <-reqCh:
+				if !nextOK {
+					queueClosed = true
+					break
+				}
+				reqBatch[batchLen] = next
+				batchLen++
+			default:
+				goto drained
+			}
+			if queueClosed {
+				break
+			}
+		}
+	drained:
 		select {
 		case <-ctx.Done():
 			// Shutting down: what is still queued is dropped, not answered.
-			s.putRequest(req)
+			for i := range batchLen {
+				s.putRequest(reqBatch[i])
+				reqBatch[i] = nil
+			}
+			if queueClosed {
+				return
+			}
 			continue
 		default:
 		}
 
-		// The client's address is known only here, where the packet was read;
-		// everything below used to receive the bytes alone, which is why an
-		// mdns node could not report a single online device. Its text is
-		// made only for a packet that needs it.
-		var responseBuf []byte
-		if req.reply == nil {
-			// A TCP writer queues the response and needs its own copy.
-			responseBuf = udpResponse[:0]
-		}
-		var response []byte
-		from := clientAddr{addr: req.addr.Addr()}
-		if req.hasParsedDNS {
-			response = s.safeHandleParsedPacket(responseBuf, req.buf[:req.size], req.parsed, req.parseErr, from)
-		} else {
-			response = s.safeHandlePacket(responseBuf, req.buf[:req.size], from)
-		}
-		if req.reply != nil {
-			req.reply(response)
-		} else if len(response) != 0 {
-			writeConn := conn
-			if req.conn != nil {
-				writeConn = req.conn
+		var batchConn *net.UDPConn
+		writeLen := 0
+		for i := range batchLen {
+			r := reqBatch[i]
+			// The client's address is known only here, where the packet was read;
+			// everything below used to receive the bytes alone, which is why an
+			// mdns node could not report a single online device. Its text is
+			// made only for a packet that needs it.
+			var responseBuf []byte
+			if r.reply == nil {
+				// A TCP writer queues the response and needs its own copy.
+				responseBuf = udpResponses[i][:0]
 			}
-			var err error
-			if req.fallbackEpoch != nil {
-				err = req.fallbackEpoch.writeIfActive(writeConn, response, req.fallbackPeer)
+			var response []byte
+			parked := false
+			from := clientAddr{addr: r.addr.Addr()}
+			if r.hasParsedDNS {
+				response = s.safeHandleParsedPacketWithScratch(&ws, responseBuf, r.buf[:r.size], r.parsed, r.parseErr, from)
 			} else {
-				_, err = writeConn.WriteToUDPAddrPort(response, req.addr)
+				response, parked = s.safeHandlePacketForRequest(&ws, responseBuf, r, conn, from)
 			}
-			if err != nil {
-				s.log.Debugf(
-					"\U0001F4A5 <yellow>UDP Write Error, Worker: <cyan>%d</cyan>, Remote: <cyan>%v</cyan>, Error: <cyan>%v</cyan></yellow>",
-					workerID,
-					req.addr,
-					err,
-				)
+			if !parked {
+				if r.reply != nil {
+					r.reply(response)
+				} else if len(response) != 0 {
+					writeConn := conn
+					if r.conn != nil {
+						writeConn = r.conn
+					}
+					if r.fallbackEpoch != nil {
+						if err := r.fallbackEpoch.writeIfActive(writeConn, response, r.fallbackPeer); err != nil {
+							s.log.Debugf(
+								"\U0001F4A5 <yellow>UDP Write Error, Worker: <cyan>%d</cyan>, Remote: <cyan>%v</cyan>, Error: <cyan>%v</cyan></yellow>",
+								workerID,
+								r.addr,
+								err,
+							)
+						}
+					} else {
+						if batchConn != nil && writeConn != batchConn {
+							flushWrites(batchConn, writeItems[:writeLen])
+							writeLen = 0
+						}
+						batchConn = writeConn
+						writeItems[writeLen] = udpBatchItem{packet: response, addr: r.addr}
+						writeLen++
+					}
+				}
 			}
 		}
-
-		s.putRequest(req)
+		flushWrites(batchConn, writeItems[:writeLen])
+		for i := range batchLen {
+			s.putRequest(reqBatch[i])
+			reqBatch[i] = nil
+		}
+		if queueClosed {
+			return
+		}
 	}
 }
 
 func (s *Server) safeHandlePacket(responseBuf, packet []byte, from clientAddr) (response []byte) {
+	return s.safeHandlePacketWithScratch(nil, responseBuf, packet, from)
+}
+
+func (s *Server) safeHandlePacketWithScratch(ws *workerScratch, responseBuf, packet []byte, from clientAddr) (response []byte) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if s.log != nil {
@@ -361,7 +473,24 @@ func (s *Server) safeHandlePacket(responseBuf, packet []byte, from clientAddr) (
 		}
 	}()
 
-	return s.handlePacketFrom(responseBuf, packet, from)
+	return s.handlePacketWithScratch(ws, responseBuf, packet, from)
+}
+
+func (s *Server) safeHandlePacketForRequest(ws *workerScratch, responseBuf []byte, req *request, defaultConn *net.UDPConn, from clientAddr) (response []byte, parked bool) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if s.log != nil {
+				s.log.Errorf(
+					"\U0001F4A5 <red>Packet Handler Panic Recovered, <yellow>%v</yellow></red>",
+					recovered,
+				)
+			}
+			response = nil
+			parked = false
+		}
+	}()
+
+	return s.handlePacketForRequest(ws, responseBuf, req.buf[:req.size], req, defaultConn, from)
 }
 
 func (s *Server) safeParseDNSDatagram(packet []byte) (parsed DnsParser.LitePacket, parseErr error, ok bool) {
@@ -381,6 +510,10 @@ func (s *Server) safeParseDNSDatagram(packet []byte) (parsed DnsParser.LitePacke
 }
 
 func (s *Server) safeHandleParsedPacket(responseBuf, packet []byte, parsed DnsParser.LitePacket, parseErr error, from clientAddr) (response []byte) {
+	return s.safeHandleParsedPacketWithScratch(nil, responseBuf, packet, parsed, parseErr, from)
+}
+
+func (s *Server) safeHandleParsedPacketWithScratch(ws *workerScratch, responseBuf, packet []byte, parsed DnsParser.LitePacket, parseErr error, from clientAddr) (response []byte) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if s.log != nil {
@@ -393,7 +526,7 @@ func (s *Server) safeHandleParsedPacket(responseBuf, packet []byte, parsed DnsPa
 		}
 	}()
 
-	return s.handleParsedPacket(responseBuf, packet, parsed, parseErr, from)
+	return s.handleParsedPacketWithScratch(ws, responseBuf, packet, parsed, parseErr, from)
 }
 
 func (s *Server) onDrop(addr netip.AddrPort, queueLen int, queueCap int) {

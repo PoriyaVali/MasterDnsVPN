@@ -375,6 +375,7 @@ func (c *Client) applySessionClientPolicy(policy VpnProto.SessionAcceptClientPol
 		// The server limits how many queries a client keeps going at once
 		// through its worker cap; pulling scales down with it.
 		c.cfg.PullPipelineDepth = 4 * c.cfg.RX_TX_Workers
+		c.cfg.DisableAutoPullPipelineDepth()
 	}
 	c.cfg.TunnelProcessWorkers = deriveSessionPolicyTunnelProcessWorkers(c.cfg.TunnelProcessWorkers, c.cfg.RX_TX_Workers)
 	c.tunnelProcessWorkers = c.cfg.TunnelProcessWorkers
@@ -415,7 +416,6 @@ func (c *Client) syncSessionPolicyDerivedState() {
 	}
 
 	c.plannerQueue = make(chan plannerTask, max(24, c.cfg.RX_TX_Workers*24))
-	c.encodedTXChannel = make(chan writerTask, max(24, c.cfg.RX_TX_Workers*24))
 	c.rxChannel = make(chan asyncReadPacket, c.cfg.EffectiveRXChannelSize())
 	c.orphanQueue = mlq.New[VpnProto.Packet](c.cfg.EffectiveOrphanQueueInitialCapacity())
 	c.dnsResponses = fragmentStore.New[dnsFragmentKey](c.cfg.EffectiveDNSResponseFragmentStoreCap())
@@ -853,7 +853,24 @@ func (c *Client) uploadPayloadMTU() int {
 	if c.sessionKeys.Load() != nil || (c.usingSessionV2() && !c.sessionReady) {
 		mtu -= sessioncrypto.UpOverhead - c.mtuCryptoOverhead
 	}
+	if c.usingCompactV2() {
+		// Compact header saves 3 bytes even on fragmented+compressed DNS/SOCKS5 frames (8B vs 11B).
+		mtu += 3
+	}
 	return max(mtu, minSealedUploadPayload)
+}
+
+func (c *Client) streamUploadPayloadMTU() int {
+	mtu := c.uploadPayloadMTU()
+	if mtu <= 0 || !c.usingCompactV2() {
+		return mtu
+	}
+	// Non-fragmented STREAM_DATA saves 5 bytes uncompressed (total +5 vs standard 11B)
+	// or 4 bytes compressed (total +4 vs standard 11B).
+	if c.uploadCompression == compression.TypeOff {
+		return mtu + 2
+	}
+	return mtu + 1
 }
 
 const minSealedUploadPayload = 16

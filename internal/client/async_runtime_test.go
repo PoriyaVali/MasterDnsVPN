@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -113,7 +114,7 @@ func TestClearPlannerQueueSpaceSignal(t *testing.T) {
 
 func TestOnRXDropIncrementsCounter(t *testing.T) {
 	c := createTestClient(t)
-	addr := &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}
+	addr := netip.MustParseAddrPort("8.8.8.8:53")
 
 	c.onRXDrop(addr)
 
@@ -125,10 +126,11 @@ func TestOnRXDropIncrementsCounter(t *testing.T) {
 func TestTrackResolverSendBoundsResolverPendingGrowth(t *testing.T) {
 	c := createTestClient(t)
 	base := time.Now()
+	endpoint := netip.MustParseAddrPort("127.0.0.1:5300")
 
 	for i := 0; i < resolverPendingHardCap+32; i++ {
 		c.balancer.pendingStoreForTest(balancerResolverSampleKey{
-			resolverAddr: "127.0.0.1:5300",
+			resolverAddr: endpoint,
 			dnsID:        uint16(i),
 		}, balancerResolverSample{
 			serverKey: "resolver-a",
@@ -141,7 +143,7 @@ func TestTrackResolverSendBoundsResolverPendingGrowth(t *testing.T) {
 
 	pendingCount := c.balancer.pendingCount()
 	_, inserted := c.balancer.pendingLookupForTest(balancerResolverSampleKey{
-		resolverAddr: "127.0.0.1:5300",
+		resolverAddr: endpoint,
 		dnsID:        binary.BigEndian.Uint16(packet),
 	})
 
@@ -156,20 +158,15 @@ func TestTrackResolverSendBoundsResolverPendingGrowth(t *testing.T) {
 func TestDrainQueues(t *testing.T) {
 	c := createTestClient(t)
 	c.plannerQueue = make(chan plannerTask, 5)
-	c.encodedTXChannel = make(chan writerTask, 5)
 	c.rxChannel = make(chan asyncReadPacket, 5)
 
 	c.plannerQueue <- plannerTask{}
-	c.encodedTXChannel <- writerTask{}
 	c.rxChannel <- asyncReadPacket{data: make([]byte, 10)}
 
 	c.drainQueues()
 
 	if len(c.plannerQueue) != 0 {
 		t.Errorf("expected plannerQueue empty, got %d", len(c.plannerQueue))
-	}
-	if len(c.encodedTXChannel) != 0 {
-		t.Errorf("expected encodedTXChannel empty, got %d", len(c.encodedTXChannel))
 	}
 	if len(c.rxChannel) != 0 {
 		t.Errorf("expected rxChannel empty, got %d", len(c.rxChannel))
@@ -229,21 +226,69 @@ func TestApplyPlannerNoConnectionPolicyRequeuesDataTask(t *testing.T) {
 	}
 }
 
-func TestRequiredWriterSlotsForFramesUsesSingleBatchSlot(t *testing.T) {
+func TestBuildPlannedOutboundFramesIntoReusesDomainCacheAndScratch(t *testing.T) {
 	c := createTestClient(t)
-
-	frames := []encodedOutboundDatagram{
-		{serverKey: "a", packet: []byte("one")},
-		{serverKey: "b", packet: []byte("two")},
-		{serverKey: "c", packet: []byte("three")},
+	conns := []Connection{
+		{
+			Domain:        "t.example.com",
+			Resolver:      "8.8.8.8",
+			ResolverPort:  53,
+			ResolverLabel: "8.8.8.8:53",
+			Key:           "a",
+		},
+		{
+			Domain:        "t.example.com",
+			Resolver:      "1.1.1.1",
+			ResolverPort:  53,
+			ResolverLabel: "1.1.1.1:53",
+			Key:           "b",
+		},
+	}
+	preparedCache := make(map[string]preparedTunnelDomain, 2)
+	packetByDomain := make(map[string][]byte)
+	var framesBuf [4]encodedOutboundDatagram
+	dnsBacking := make([]byte, 0, 512)
+	scratch := txEncodeScratch{
+		rawBuf:     make([]byte, 0, 512),
+		sealedBuf:  make([]byte, 0, 512),
+		encodedBuf: make([]byte, 0, 512),
+		dnsBuf:     dnsBacking,
+	}
+	task := plannerTask{
+		opts: VpnProto.BuildOptions{
+			SessionID:     1,
+			SessionCookie: 2,
+			PacketType:    Enums.PACKET_PING,
+		},
 	}
 
-	if got := c.requiredWriterSlotsForFrames(frames); got != 1 {
-		t.Fatalf("expected one writer queue slot for a multi-frame batch, got=%d", got)
+	frames, err := c.buildPlannedOutboundFramesInto(task, conns, "t.example.com", packetByDomain, preparedCache, framesBuf[:0], &scratch)
+	if err != nil || len(frames) != 2 {
+		t.Fatalf("first buildPlannedOutboundFramesInto failed: len=%d err=%v", len(frames), err)
+	}
+	if len(preparedCache) != 1 {
+		t.Fatalf("expected 1 cached domain, got %d", len(preparedCache))
+	}
+	firstPrepared, ok := preparedCache["t.example.com"]
+	if !ok {
+		t.Fatal("expected domain to remain cached after first call")
+	}
+	if cap(scratch.dnsBuf) != cap(dnsBacking) {
+		t.Fatalf("expected dnsBuf scratch reuse, cap=%d want=%d", cap(scratch.dnsBuf), cap(dnsBacking))
 	}
 
-	if got := c.requiredWriterSlotsForFrames(nil); got != 0 {
-		t.Fatalf("expected zero writer queue slots for empty frames, got=%d", got)
+	frames, err = c.buildPlannedOutboundFramesInto(task, conns, "t.example.com", packetByDomain, preparedCache, framesBuf[:0], &scratch)
+	if err != nil || len(frames) != 2 {
+		t.Fatalf("second buildPlannedOutboundFramesInto failed: len=%d err=%v", len(frames), err)
+	}
+	if len(preparedCache) != 1 {
+		t.Fatalf("expected domain cache to persist across calls, got %d", len(preparedCache))
+	}
+	if &preparedCache["t.example.com"].qname[0] != &firstPrepared.qname[0] {
+		t.Fatal("expected preparedDomainByName entry to be reused without re-encoding")
+	}
+	if cap(scratch.dnsBuf) != cap(dnsBacking) {
+		t.Fatalf("expected dnsBuf scratch reuse on second call, cap=%d want=%d", cap(scratch.dnsBuf), cap(dnsBacking))
 	}
 }
 
@@ -371,7 +416,7 @@ func TestResolverHealthLoopCollectsResolverTimeoutsWhenAutoDisableEnabled(t *tes
 	addr := &net.UDPAddr{IP: net.ParseIP("8.8.8.8"), Port: 53}
 	serverKey := "resolver-a"
 	key := balancerResolverSampleKey{
-		resolverAddr: addr.String(),
+		resolverAddr: queryResolverEndpoint(addr),
 		dnsID:        0x1337,
 	}
 
@@ -416,7 +461,7 @@ func TestHandleInboundPacketTreatsServerFailureWithoutTXTAsResolverFailure(t *te
 
 	dnsID := binary.BigEndian.Uint16(response[:2])
 	c.balancer.pendingStoreForTest(balancerResolverSampleKey{
-		resolverAddr: addr.String(),
+		resolverAddr: queryResolverEndpoint(addr),
 		dnsID:        dnsID,
 	}, balancerResolverSample{
 		serverKey: "a",

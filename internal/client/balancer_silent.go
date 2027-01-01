@@ -158,3 +158,61 @@ func (b *Balancer) routingResolvers(active []Connection, now time.Time, probe bo
 	}
 	return answering, probes
 }
+
+func (b *Balancer) routingEntries(entries []activeResolverEntry, now time.Time, probe bool) (answering []activeResolverEntry, probes []Connection) {
+	var scratch [16]bool
+	silent := scratch[:0]
+	if len(entries) > len(scratch) {
+		silent = make([]bool, 0, len(entries))
+	}
+	silentCount := 0
+	for i := range entries {
+		isSilent := entries[i].stats.silentAt(now, entries[i].conn.MTUResolveTime)
+		silent = append(silent, isSilent)
+		if isSilent {
+			silentCount++
+		}
+	}
+	if silentCount == len(entries) {
+		reserveConns := b.pool.reservePaths(now)
+		if len(reserveConns) == 0 {
+			return entries, nil
+		}
+		if probe && len(entries) > 0 && takeProbeSlot(&b.reserveProbeAt, now) {
+			idx := (b.reserveProbeRR.Add(1) - 1) % uint64(len(entries))
+			if stats := entries[idx].stats; stats != nil && stats.takeProbe(now) {
+				probes = append(probes, entries[idx].conn)
+			}
+		}
+		resEntries := make([]activeResolverEntry, len(reserveConns))
+		for i, conn := range reserveConns {
+			entry := b.pool.entryForKey(conn.Key)
+			entry.conn = conn
+			entry.addrPort = connectionAddrPort(conn)
+			resEntries[i] = entry
+		}
+		return resEntries, probes
+	}
+	if silentCount == 0 {
+		return entries, nil
+	}
+	answering = make([]activeResolverEntry, 0, len(entries)-silentCount)
+	for i := range entries {
+		if !silent[i] {
+			answering = append(answering, entries[i])
+			continue
+		}
+		if !probe {
+			continue
+		}
+		stats := entries[i].stats
+		if stats.silence.reported.CompareAndSwap(false, true) && b.log != nil {
+			b.log.Warnf("<yellow>Resolver stopped answering: <cyan>%s</cyan> (%d queries unanswered); probing it once a second</yellow>",
+				entries[i].conn.ResolverLabel, stats.silence.unanswered.Load())
+		}
+		if stats.takeProbe(now) {
+			probes = append(probes, entries[i].conn)
+		}
+	}
+	return answering, probes
+}

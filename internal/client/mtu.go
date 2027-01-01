@@ -150,13 +150,14 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 	validConns, oldMinUp, oldMinDown, _ := summarizeValidMTUConnections(connections)
 	totalValid := len(validConns)
 
-	if totalValid < 5 {
+	if totalValid < 3 {
 		return summarizeValidMTUConnections(validConns)
 	}
 
 	var maxDropRatio float64
 	var toleranceRatio float64
 	var minGainUp, minGainDown int
+	relativeGainReq := 0.35
 
 	switch {
 	case totalValid > 1000:
@@ -194,11 +195,17 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 		toleranceRatio = 0.72
 		minGainUp = 56
 		minGainDown = 128
-	default: // 5–24 resolvers
+	case totalValid >= 5: // 5–24 resolvers
 		maxDropRatio = 0.20
 		toleranceRatio = 0.70
 		minGainUp = 64
 		minGainDown = 160
+	default: // 3–4 resolvers
+		maxDropRatio = 0.0
+		toleranceRatio = 0.50
+		minGainUp = 60
+		minGainDown = 250
+		relativeGainReq = 0.75
 	}
 
 	maxAllowedDrops := int(float64(totalValid) * maxDropRatio)
@@ -207,9 +214,8 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 	}
 
 	const (
-		minGapAbsUp     = 24
-		minGapAbsDown   = 96
-		relativeGainReq = 0.35
+		minGapAbsUp   = 24
+		minGapAbsDown = 96
 	)
 
 	upList := make([]int, totalValid)
@@ -222,8 +228,13 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 	sort.Ints(upList)
 	sort.Ints(downList)
 
+	refIdx := totalValid * 3 / 4
+	if totalValid < 5 {
+		refIdx = totalValid / 2
+	}
+
 	// Upload analysis
-	p75Up := upList[totalValid*3/4]
+	p75Up := upList[refIdx]
 	thresholdUp := int(float64(p75Up) * toleranceRatio)
 	if p75Up-thresholdUp < minGapAbsUp {
 		thresholdUp = p75Up - minGapAbsUp
@@ -262,7 +273,7 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 	}
 
 	// Download analysis
-	p75Down := downList[totalValid*3/4]
+	p75Down := downList[refIdx]
 	thresholdDown := int(float64(p75Down) * toleranceRatio)
 	if p75Down-thresholdDown < minGapAbsDown {
 		thresholdDown = p75Down - minGapAbsDown
@@ -346,9 +357,9 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 		}
 	}
 
-	if len(trulyFinalConns) == 0 {
+	if len(trulyFinalConns) == 0 || (totalValid >= 2 && len(trulyFinalConns) < 2) {
 		if c.log != nil && c.log.Enabled(logger.LevelDebug) {
-			c.log.Debugf("[MTU Optimizer] Aborted: filter would have removed all %d connections.", totalValid)
+			c.log.Debugf("[MTU Optimizer] Aborted: filter would have left %d/%d connections.", len(trulyFinalConns), totalValid)
 		}
 		return summarizeValidMTUConnections(validConns)
 	}
@@ -1255,12 +1266,14 @@ func (c *Client) testDownloadMTU(ctx context.Context, conn Connection, probeTran
 		c.log.Debugf("<cyan>[MTU]</cyan> Testing download MTU for %s", conn.Domain)
 	}
 
-	best, bestRTT := c.binarySearchMTU(
+	best, bestRTT := c.binarySearchMTUWithOptions(
 		ctx,
 		"download mtu",
 		c.cfg.MinDownloadMTU,
 		c.cfg.MaxDownloadMTU,
 		minDownloadMTUFloor,
+		480,
+		8,
 		func(candidate int, isRetry bool) (bool, time.Duration, error) {
 			return c.sendDownloadMTUProbe(ctx, conn, probeTransport, candidate, uploadMTU, c.mtuProbeTimeout(), mtuProbeOptions{
 				IsRetry: isRetry,
@@ -1276,6 +1289,10 @@ func (c *Client) testDownloadMTU(ctx context.Context, conn Connection, probeTran
 }
 
 func (c *Client) binarySearchMTU(ctx context.Context, label string, minValue, maxValue int, minFloor int, testFn func(int, bool) (bool, time.Duration, error)) (int, time.Duration) {
+	return c.binarySearchMTUWithOptions(ctx, label, minValue, maxValue, minFloor, 0, 1, testFn)
+}
+
+func (c *Client) binarySearchMTUWithOptions(ctx context.Context, label string, minValue, maxValue int, minFloor int, firstPivot int, minStep int, testFn func(int, bool) (bool, time.Duration, error)) (int, time.Duration) {
 	if maxValue <= 0 {
 		return 0, 0
 	}
@@ -1354,7 +1371,22 @@ func (c *Client) binarySearchMTU(ctx context.Context, label string, minValue, ma
 
 	left := low + 1
 	right := high - 1
+	if firstPivot > left && firstPivot < right {
+		if err := ctx.Err(); err != nil {
+			return 0, 0
+		}
+		if ok, rtt := check(firstPivot); ok {
+			best = firstPivot
+			bestRTT = rtt
+			left = firstPivot + 1
+		} else {
+			right = firstPivot - 1
+		}
+	}
 	for left <= right {
+		if minStep > 1 && right-left < minStep {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return 0, 0
 		}

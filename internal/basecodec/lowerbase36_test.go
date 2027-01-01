@@ -128,3 +128,53 @@ func TestEncodeLowerBase36ToMatchesStringEncoding(t *testing.T) {
 		t.Fatalf("EncodeLowerBase36To mismatch: got=%q want=%q", got, want)
 	}
 }
+
+func TestDecodeLowerBase36IntoParityAndAllocs(t *testing.T) {
+	original := make([]byte, 140)
+	for i := range original {
+		original[i] = byte(i*13 + 7)
+	}
+	encoded := EncodeLowerBase36Bytes(original)
+	dst := make([]byte, 0, 256)
+
+	got, err := DecodeLowerBase36Into(dst, encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(got) != cap(dst) {
+		t.Fatalf("DecodeLowerBase36Into allocated instead of reusing dst: got cap %d want %d", cap(got), cap(dst))
+	}
+	if len(got) != len(original) {
+		t.Fatalf("decoded len mismatch: got=%d want=%d", len(got), len(original))
+	}
+	for i := range original {
+		if got[i] != original[i] {
+			t.Fatalf("byte %d mismatch: got=%d want=%d", i, got[i], original[i])
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		out, err := DecodeLowerBase36Into(dst, encoded)
+		if err != nil || len(out) != len(original) {
+			t.Fatal("DecodeLowerBase36Into failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecodeLowerBase36Into allocated %.2f times per run, want 0", allocs)
+	}
+}
+
+func BenchmarkDecodeLowerBase36Into(b *testing.B) {
+	original := make([]byte, 140)
+	for i := range original {
+		original[i] = byte(i*13 + 7)
+	}
+	encoded := EncodeLowerBase36Bytes(original)
+	dst := make([]byte, 0, 256)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		out, err := DecodeLowerBase36Into(dst, encoded)
+		if err != nil || len(out) != len(original) {
+			b.Fatal("DecodeLowerBase36Into failed")
+		}
+	}
+}

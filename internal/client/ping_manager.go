@@ -15,6 +15,7 @@ import (
 	"time"
 
 	Enums "masterdnsvpn-go/internal/enums"
+	VpnProto "masterdnsvpn-go/internal/vpnproto"
 )
 
 type PingManager struct {
@@ -202,7 +203,7 @@ func (p *PingManager) pingLoop() {
 		lastPing := max64(p.lastPingSentAt.Load(), lastQueued)
 
 		if nowNano-lastPing >= int64(interval) && p.client.SessionReady() {
-			if p.queuePing() {
+			if p.queuePing(interval) {
 				lastQueued = nowNano
 				lastPing = nowNano
 			}
@@ -232,8 +233,18 @@ func (p *PingManager) pingLoop() {
 
 // queuePing puts one PING on stream 0. Every answer to a query carries
 // whatever the server has queued, so a ping also pulls data down.
-func (p *PingManager) queuePing() bool {
-	payload, err := p.client.sessionPingPayload()
+func (p *PingManager) queuePing(interval time.Duration) bool {
+	var payload []byte
+	var err error
+	if p.client != nil && p.client.hasServerCap(VpnProto.SessionCapLongPoll) && p.client.sessionKeys.Load() != nil {
+		hold := uint8(15)
+		if interval >= p.client.cfg.PingCooldownInterval() {
+			hold = 25
+		}
+		payload, err = p.client.longPollPingPayload(hold)
+	} else {
+		payload, err = p.client.sessionPingPayload()
+	}
 	if err != nil {
 		return false
 	}
@@ -267,6 +278,13 @@ func (p *PingManager) nextPingSequence() uint16 {
 		return 0
 	}
 	return uint16(p.nextPingSeq.Add(1))
+}
+
+func (c *Client) longPollPingPayload(holdTenths uint8) ([]byte, error) {
+	if c != nil && c.hasServerCap(VpnProto.SessionCapLongPoll) && c.sessionKeys.Load() != nil && holdTenths > 0 {
+		return []byte{'L', holdTenths}, nil
+	}
+	return c.sessionPingPayload()
 }
 
 func (c *Client) sessionPingPayload() ([]byte, error) {

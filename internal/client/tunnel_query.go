@@ -46,12 +46,60 @@ func (c *Client) buildTunnelTXTQueryRaw(domain string, options VpnProto.BuildOpt
 	return buildTunnelTXTQuestionBytes(domain, encoded)
 }
 
+// txEncodeScratch holds reusable per-worker buffers for outbound frame encoding.
+type txEncodeScratch struct {
+	rawBuf     []byte
+	sealedBuf  []byte
+	encodedBuf []byte
+	dnsBuf     []byte
+}
+
 func (c *Client) buildEncodedAutoWithCompressionTrace(options VpnProto.BuildOptions) ([]byte, error) {
-	raw, err := VpnProto.BuildRawAuto(options, c.cfg.CompressionMinSize)
+	return c.buildEncodedAutoInto(nil, options)
+}
+
+func (c *Client) buildEncodedAutoInto(scratch *txEncodeScratch, options VpnProto.BuildOptions) ([]byte, error) {
+	var rawDst []byte
+	if scratch != nil {
+		rawDst = scratch.rawBuf[:0]
+	}
+	if options.SessionID != 0 && !isPreSessionPacketType(options.PacketType) && c.usingCompactV2() && VpnProto.CanEncodeCompact(options.PacketType) {
+		if keys := c.sessionKeys.Load(); keys != nil {
+			raw, err := VpnProto.BuildCompactAutoInto(rawDst, options, c.cfg.CompressionMinSize, false)
+			if err != nil {
+				return nil, err
+			}
+			var sealedDst []byte
+			if scratch != nil {
+				scratch.rawBuf = raw
+				sealedDst = scratch.sealedBuf[:0]
+			}
+			sealed, err := keys.SealUpCompactTo(sealedDst, &c.v2Mask, options.SessionID, raw)
+			if err != nil {
+				return nil, err
+			}
+			if scratch != nil {
+				scratch.sealedBuf = sealed
+				encLen := baseCodec.EncodedLen(len(sealed))
+				if cap(scratch.encodedBuf) >= encLen {
+					scratch.encodedBuf = scratch.encodedBuf[:encLen]
+				} else {
+					scratch.encodedBuf = make([]byte, encLen)
+				}
+				n := baseCodec.EncodeTo(scratch.encodedBuf, sealed)
+				return scratch.encodedBuf[:n], nil
+			}
+			return baseCodec.EncodeToBytes(sealed), nil
+		}
+	}
+	raw, err := VpnProto.BuildRawAutoInto(rawDst, options, c.cfg.CompressionMinSize)
 	if err != nil {
 		return nil, err
 	}
-	return c.encodeFrame(options.SessionID, options.PacketType, raw)
+	if scratch != nil {
+		scratch.rawBuf = raw
+	}
+	return c.encodeFrameInto(scratch, options.SessionID, options.PacketType, raw)
 }
 
 // encodeFrame turns a raw frame into query-name bytes. A frame belonging to a
@@ -60,11 +108,30 @@ func (c *Client) buildEncodedAutoWithCompressionTrace(options VpnProto.BuildOpti
 // which have no session to be sealed for - goes under the node's shared codec
 // as it always has.
 func (c *Client) encodeFrame(sessionID uint8, packetType uint8, raw []byte) ([]byte, error) {
+	return c.encodeFrameInto(nil, sessionID, packetType, raw)
+}
+
+func (c *Client) encodeFrameInto(scratch *txEncodeScratch, sessionID uint8, packetType uint8, raw []byte) ([]byte, error) {
 	if sessionID != 0 && !isPreSessionPacketType(packetType) {
 		if keys := c.sessionKeys.Load(); keys != nil {
-			sealed, err := keys.SealUp(&c.v2Mask, sessionID, raw)
+			var sealedDst []byte
+			if scratch != nil {
+				sealedDst = scratch.sealedBuf[:0]
+			}
+			sealed, err := keys.SealUpTo(sealedDst, &c.v2Mask, sessionID, raw)
 			if err != nil {
 				return nil, err
+			}
+			if scratch != nil {
+				scratch.sealedBuf = sealed
+				encLen := baseCodec.EncodedLen(len(sealed))
+				if cap(scratch.encodedBuf) >= encLen {
+					scratch.encodedBuf = scratch.encodedBuf[:encLen]
+				} else {
+					scratch.encodedBuf = make([]byte, encLen)
+				}
+				n := baseCodec.EncodeTo(scratch.encodedBuf, sealed)
+				return scratch.encodedBuf[:n], nil
 			}
 			return baseCodec.EncodeToBytes(sealed), nil
 		}

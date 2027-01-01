@@ -64,7 +64,8 @@ type sessionRecord struct {
 	keys *sessioncrypto.Keys
 	// deviceAddr stands in for the client address when counting devices; ""
 	// means the client sent no device, and the resolver address is used.
-	deviceAddr                          string
+	deviceAddr    string
+	cachedAddrUse atomic.Pointer[addrUse]
 	MaxPackedBlocks                     int
 	StreamReadBufferSize                int
 	CreatedAt                           time.Time
@@ -97,6 +98,13 @@ type sessionRecord struct {
 
 	// early holds data for streams whose SYN has not arrived (early_data.go).
 	early earlyDataBuffer
+
+	peerCaps    atomic.Uint32
+	hasHeldPoll atomic.Bool
+	longPollMu  sync.Mutex
+	heldPoll    *heldLongPoll
+	heldPollGen uint64
+	onTXReady   func(*sessionRecord)
 }
 
 type recentlyClosedStreamRecord struct {
@@ -183,6 +191,7 @@ type sessionRuntimeView struct {
 	DownloadMTU         uint16
 	DownloadMTUBytes    int
 	MaxPackedBlocks     int
+	PeerCaps            uint8
 }
 
 type closedSessionRecord struct {
@@ -211,7 +220,8 @@ type sessionValidationResult struct {
 	Valid  bool
 	// Unsealed: the session is v2 and this packet was not sealed for it.
 	Unsealed bool
-	Active   *sessionRuntimeView
+	Active   sessionRuntimeView
+	Record   *sessionRecord
 }
 
 type closedSessionCleanup struct {
@@ -247,6 +257,7 @@ type sessionStore struct {
 	closedRetention time.Duration
 	// streamCleanup is handed to every record this store creates.
 	streamCleanup func(uint8, uint16)
+	onTXReady     func(*sessionRecord)
 }
 
 func newSessionStore(orphanQueueCap int, streamQueueCap int, options ...any) *sessionStore {
@@ -425,6 +436,7 @@ func (s *sessionStore) findOrCreateFor(
 		RecentlyClosedCap:          s.recentlyClosedCap,
 		OrphanQueue:                mlq.New[VpnProto.Packet](s.orphanQueueCap),
 		streamCleanup:              s.streamCleanup,
+		onTXReady:                  s.onTXReady,
 	}
 
 	// Initialize virtual Stream 0 for control packets
@@ -598,8 +610,8 @@ func (s *sessionStore) ValidateAndTouchAuth(sessionID uint8, cookie uint8, seale
 			Unsealed: record.v2 && !sealed,
 		}
 		if result.Valid {
-			view := record.runtimeView()
-			result.Active = &view
+			result.Active = record.runtimeView()
+			result.Record = record
 		}
 		s.mu.RUnlock()
 		if result.Valid {
@@ -988,6 +1000,38 @@ func (r *sessionRecord) runtimeView() sessionRuntimeView {
 		DownloadMTU:         r.DownloadMTU,
 		DownloadMTUBytes:    r.DownloadMTUBytes,
 		MaxPackedBlocks:     r.MaxPackedBlocks,
+		PeerCaps:            uint8(r.peerCaps.Load()),
+	}
+}
+
+func (r *sessionRecord) hasPeerCap(cap uint8) bool {
+	return r != nil && uint8(r.peerCaps.Load())&cap != 0
+}
+
+func (r *sessionRecord) enablePeerCaps(caps uint8) {
+	if r == nil || caps == 0 {
+		return
+	}
+	var added uint8
+	for {
+		old := r.peerCaps.Load()
+		next := old | uint32(caps)
+		if next == old {
+			return
+		}
+		if r.peerCaps.CompareAndSwap(old, next) {
+			added = uint8(next &^ old)
+			break
+		}
+	}
+	if added&VpnProto.SessionCapSACK != 0 {
+		r.StreamsMu.RLock()
+		for _, stream := range r.Streams {
+			if stream != nil && stream.ARQ != nil {
+				stream.ARQ.SetSACKEnabled(true)
+			}
+		}
+		r.StreamsMu.RUnlock()
 	}
 }
 
@@ -1041,7 +1085,9 @@ func (r *sessionRecord) getOrCreateStream(streamID uint16, arqConfig arq.Config,
 
 	delete(r.RecentlyClosed, streamID)
 
+	arqConfig.EnableSACK = r.hasPeerCap(VpnProto.SessionCapSACK)
 	s := NewStreamServer(streamID, r.ID, arqConfig, localConn, r.DownloadMTUBytes, r.StreamQueueCap, logger)
+	s.session = r
 	s.onClosed = r.onStreamClosed
 	r.Streams[streamID] = s
 
@@ -1408,6 +1454,9 @@ func (r *sessionRecord) enqueueOrphanReset(packetType uint8, streamID uint16, se
 	key := orphanResetKey(packetType, streamID)
 	// Orphans have high priority (0).
 	r.OrphanQueue.Push(0, key, packet)
+	if r.hasHeldPoll.Load() {
+		r.triggerLongPollWake()
+	}
 }
 
 // deviceKey is what this session's traffic is counted against as a device:
@@ -1418,4 +1467,24 @@ func (v *sessionRuntimeView) deviceKey(from clientAddr) string {
 		return v.deviceAddr
 	}
 	return from.String()
+}
+
+// noteTraffic records per-device/address byte volume without taking locks on the
+// steady-state hot path.
+func (r *sessionRecord) noteTraffic(from clientAddr, now time.Time, n int64) {
+	if r == nil || r.user == nil {
+		return
+	}
+	if r.deviceAddr != "" {
+		if u := r.cachedAddrUse.Load(); u != nil && !u.evicted.Load() {
+			u.lastNs.Store(now.UnixNano())
+			u.bytes.Add(n)
+			return
+		}
+		if u := r.user.addrs.noteAndPin(r.deviceAddr, now, n); u != nil {
+			r.cachedAddrUse.Store(u)
+		}
+		return
+	}
+	r.user.addrs.noteClientAddr(from, now, n)
 }

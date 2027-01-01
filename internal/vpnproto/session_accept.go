@@ -30,6 +30,14 @@ const (
 	// for that stream instead of being answered with a reset. A client may
 	// then send a connection's first bytes right behind its SYN.
 	SessionCapEarlyData uint8 = 1 << 0
+	// SessionCapSACK: cumulative ACK + 64-bit selective ACK bitmap frames.
+	SessionCapSACK uint8 = 1 << 1
+	// SessionCapBundling: multiple length-prefixed compact sub-frames per DNS packet.
+	SessionCapBundling uint8 = 1 << 2
+	// SessionCapLongPoll: server may hold idle PINGs briefly to push queued data immediately.
+	SessionCapLongPoll uint8 = 1 << 3
+	// SessionCapCompactV2: omit redundant SessionID/Cookie/Check inside V2 AEAD frames.
+	SessionCapCompactV2 uint8 = 1 << 4
 )
 
 // SessionAcceptPayload defines the full SESSION_ACCEPT payload:

@@ -29,6 +29,7 @@ type ClientConfig struct {
 	ResolversFilePath            string   `toml:"-"`
 	explicitRX_TX_Workers        bool     `toml:"-"`
 	explicitTunnelProcessWorkers bool     `toml:"-"`
+	autoPullPipelineDepth        bool     `toml:"-"`
 	ProtocolType                 string   `toml:"PROTOCOL_TYPE"`
 	Domains                      []string `toml:"DOMAINS"`
 	ListenIP                     string   `toml:"LISTEN_IP"`
@@ -213,6 +214,20 @@ func (c ClientConfig) IsLoadBalanced() bool {
 	return len(c.ServerProfiles) > 0
 }
 
+// AutoPullPipelineDepth reports whether PullPipelineDepth was auto-derived from
+// RX_TX_Workers rather than explicitly configured or clamped.
+func (c ClientConfig) AutoPullPipelineDepth() bool {
+	return c.autoPullPipelineDepth
+}
+
+// DisableAutoPullPipelineDepth pins the current PullPipelineDepth so runtime
+// adaptation does not raise it above an enforced cap.
+func (c *ClientConfig) DisableAutoPullPipelineDepth() {
+	if c != nil {
+		c.autoPullPipelineDepth = false
+	}
+}
+
 // LoadBalancerStickyTTL is how long a destination stays on the server that
 // first carried it.
 func (c ClientConfig) LoadBalancerStickyTTL() time.Duration {
@@ -271,7 +286,7 @@ func defaultClientConfig() ClientConfig {
 		MinUploadMTU:                          38,
 		MinDownloadMTU:                        100,
 		MaxUploadMTU:                          150,
-		MaxDownloadMTU:                        500,
+		MaxDownloadMTU:                        1150,
 		AutoRemoveLowMTUServers:               true,
 		MTUTestRetries:                        2,
 		MTUTestTimeout:                        2.0,
@@ -620,7 +635,10 @@ func finalizeClientConfigCommon(cfg ClientConfig, requireTunnel bool) (ClientCon
 		// Auto: scales with the parallelism the profile already asks for
 		// (the Android app's throttled/balanced/clean profiles use 8/24/64
 		// workers), never so low that it does nothing.
+		cfg.autoPullPipelineDepth = true
 		cfg.PullPipelineDepth = clampInt(4*cfg.RX_TX_Workers, 32, 256)
+	} else {
+		cfg.autoPullPipelineDepth = false
 	}
 	cfg.PullPipelineDepth = clampInt(cfg.PullPipelineDepth, -1, 256)
 	cfg.RXChannelSize = clampInt(defaultIntBelow(cfg.RXChannelSize, 1, 4096), 64, 65536)

@@ -47,8 +47,23 @@ func DecodeRawBase64(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
+	return DecodeRawBase64Into(nil, data)
+}
 
-	out := make([]byte, rawBase64Encoding.DecodedLen(len(data)))
+// DecodeRawBase64Into decodes raw standard base64 into dst when its capacity
+// is sufficient, otherwise allocating a new slice. dst must not overlap data.
+func DecodeRawBase64Into(dst, data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return dst[:0], nil
+	}
+
+	needed := rawBase64Encoding.DecodedLen(len(data))
+	var out []byte
+	if cap(dst) >= needed {
+		out = dst[:needed]
+	} else {
+		out = make([]byte, needed)
+	}
 	n, err := rawBase64Encoding.Decode(out, data)
 	if err != nil {
 		return nil, err

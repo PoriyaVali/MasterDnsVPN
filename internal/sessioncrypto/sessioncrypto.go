@@ -43,11 +43,12 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/netip"
 
-	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -74,7 +75,8 @@ const (
 	// Smallest frame the tunnel protocol can produce (ID, type, cookie, check).
 	minFrameLen = 4
 
-	routeMarker byte = 0x5A
+	routeMarker        byte = 0x5A
+	compactRouteMarker byte = 0xA5
 )
 
 var ErrShortKey = errors.New("sessioncrypto: short key material")
@@ -188,30 +190,92 @@ func DeriveKeys(k UserKey, signature []byte, device [DeviceLen]byte) (*Keys, err
 	return &Keys{up: up, down: down}, nil
 }
 
-func routeMask(mask *MaskKey, r []byte) ([upRouteLen]byte, error) {
-	var nonce [chacha20.NonceSize]byte
-	copy(nonce[4:], r[:upRandLen])
-	stream, err := chacha20.NewUnauthenticatedCipher(mask[:], nonce[:])
-	if err != nil {
-		return [upRouteLen]byte{}, err
-	}
-	var ks [upRouteLen]byte
-	stream.XORKeyStream(ks[:], ks[:])
-	return ks, nil
+func quarterRound(a, b, c, d uint32) (uint32, uint32, uint32, uint32) {
+	a += b
+	d ^= a
+	d = bits.RotateLeft32(d, 16)
+	c += d
+	b ^= c
+	b = bits.RotateLeft32(b, 12)
+	a += b
+	d ^= a
+	d = bits.RotateLeft32(d, 8)
+	c += d
+	b ^= c
+	b = bits.RotateLeft32(b, 7)
+	return a, b, c, d
 }
 
-func upNonce(r []byte) []byte {
-	nonce := make([]byte, chacha20poly1305.NonceSize)
+// routeMask computes the first two keystream bytes of ChaCha20(mask, counter=0, nonce=0^4||r)
+// directly on the stack without allocating a cipher stream.
+func routeMask(mask *MaskKey, r []byte) ([upRouteLen]byte, error) {
+	const (
+		c0 = uint32(0x61707865)
+		c1 = uint32(0x3320646e)
+		c2 = uint32(0x79622d32)
+		c3 = uint32(0x6b206574)
+	)
+	x0, x1, x2, x3 := c0, c1, c2, c3
+	x4 := binary.LittleEndian.Uint32(mask[0:4])
+	x5 := binary.LittleEndian.Uint32(mask[4:8])
+	x6 := binary.LittleEndian.Uint32(mask[8:12])
+	x7 := binary.LittleEndian.Uint32(mask[12:16])
+	x8 := binary.LittleEndian.Uint32(mask[16:20])
+	x9 := binary.LittleEndian.Uint32(mask[20:24])
+	x10 := binary.LittleEndian.Uint32(mask[24:28])
+	x11 := binary.LittleEndian.Uint32(mask[28:32])
+	x12, x13 := uint32(0), uint32(0)
+	x14 := binary.LittleEndian.Uint32(r[0:4])
+	x15 := binary.LittleEndian.Uint32(r[4:8])
+
+	for range 10 {
+		x0, x4, x8, x12 = quarterRound(x0, x4, x8, x12)
+		x1, x5, x9, x13 = quarterRound(x1, x5, x9, x13)
+		x2, x6, x10, x14 = quarterRound(x2, x6, x10, x14)
+		x3, x7, x11, x15 = quarterRound(x3, x7, x11, x15)
+
+		x0, x5, x10, x15 = quarterRound(x0, x5, x10, x15)
+		x1, x6, x11, x12 = quarterRound(x1, x6, x11, x12)
+		x2, x7, x8, x13 = quarterRound(x2, x7, x8, x13)
+		x3, x4, x9, x14 = quarterRound(x3, x4, x9, x14)
+	}
+	w0 := x0 + c0
+	return [upRouteLen]byte{byte(w0), byte(w0 >> 8)}, nil
+}
+
+func upNonce(r []byte) [chacha20poly1305.NonceSize]byte {
+	var nonce [chacha20poly1305.NonceSize]byte
 	copy(nonce[chacha20poly1305.NonceSize-upRandLen:], r[:upRandLen])
 	return nonce
 }
 
 // SealUp seals a client -> server frame for session sessionID.
 func (k *Keys) SealUp(mask *MaskKey, sessionID uint8, frame []byte) ([]byte, error) {
+	return k.SealUpTo(nil, mask, sessionID, frame)
+}
+
+// SealUpTo is SealUp writing into dst's storage when it is large enough.
+// dst must not overlap frame.
+func (k *Keys) SealUpTo(dst []byte, mask *MaskKey, sessionID uint8, frame []byte) ([]byte, error) {
+	return k.sealUpToWithMarker(dst, mask, sessionID, routeMarker, frame)
+}
+
+// SealUpCompactTo seals a compact V2 client -> server frame using compactRouteMarker.
+func (k *Keys) SealUpCompactTo(dst []byte, mask *MaskKey, sessionID uint8, frame []byte) ([]byte, error) {
+	return k.sealUpToWithMarker(dst, mask, sessionID, compactRouteMarker, frame)
+}
+
+func (k *Keys) sealUpToWithMarker(dst []byte, mask *MaskKey, sessionID uint8, marker byte, frame []byte) ([]byte, error) {
 	if k == nil || mask == nil {
 		return nil, errors.New("sessioncrypto: no keys")
 	}
-	out := make([]byte, upHeadLen, upHeadLen+len(frame)+chacha20poly1305.Overhead)
+	size := upHeadLen + len(frame) + chacha20poly1305.Overhead
+	var out []byte
+	if cap(dst) >= size {
+		out = dst[:upHeadLen]
+	} else {
+		out = make([]byte, upHeadLen, size)
+	}
 	if _, err := rand.Read(out[:upRandLen]); err != nil {
 		return nil, fmt.Errorf("sessioncrypto: nonce: %w", err)
 	}
@@ -220,33 +284,65 @@ func (k *Keys) SealUp(mask *MaskKey, sessionID uint8, frame []byte) ([]byte, err
 		return nil, err
 	}
 	out[upRandLen] = sessionID ^ ks[0]
-	out[upRandLen+1] = routeMarker ^ ks[1]
-	return k.up.Seal(out, upNonce(out[:upRandLen]), frame, out[:upHeadLen]), nil
+	out[upRandLen+1] = marker ^ ks[1]
+	nonce := upNonce(out[:upRandLen])
+	return k.up.Seal(out, nonce[:], frame, out[:upHeadLen]), nil
 }
 
 // PeekRoute reports the session a sealed upstream frame is addressed to, or
 // ok=false when b is not shaped like one (it is then a v1 frame). A true
 // answer is only a routing hint: nothing is trusted until OpenUp succeeds.
 func PeekRoute(mask *MaskKey, b []byte) (sessionID uint8, ok bool) {
-	if mask == nil || len(b) < UpOverhead+minFrameLen {
+	sessionID, compact, ok := PeekRouteMode(mask, b)
+	if !ok || compact {
 		return 0, false
+	}
+	return sessionID, true
+}
+
+// PeekRouteMode reports the session ID and whether b uses the compact V2 route
+// marker. A compact frame can be as short as 1 plaintext byte (PACKET_PING).
+func PeekRouteMode(mask *MaskKey, b []byte) (sessionID uint8, compact bool, ok bool) {
+	if mask == nil || len(b) < UpOverhead+1 {
+		return 0, false, false
 	}
 	ks, err := routeMask(mask, b[:upRandLen])
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
-	if b[upRandLen+1]^ks[1] != routeMarker {
-		return 0, false
+	m := b[upRandLen+1] ^ ks[1]
+	if m == routeMarker && len(b) >= UpOverhead+minFrameLen {
+		return b[upRandLen] ^ ks[0], false, true
 	}
-	return b[upRandLen] ^ ks[0], true
+	if m == compactRouteMarker {
+		return b[upRandLen] ^ ks[0], true, true
+	}
+	return 0, false, false
 }
 
 // OpenUp authenticates and decrypts a sealed upstream frame.
 func (k *Keys) OpenUp(b []byte) ([]byte, bool) {
+	return k.OpenUpTo(nil, b)
+}
+
+// OpenUpTo authenticates and decrypts a sealed upstream frame, reusing dst's
+// backing array when large enough. dst must not overlap b.
+func (k *Keys) OpenUpTo(dst, b []byte) ([]byte, bool) {
 	if k == nil || len(b) < UpOverhead {
 		return nil, false
 	}
-	frame, err := k.up.Open(nil, upNonce(b[:upRandLen]), b[upHeadLen:], b[:upHeadLen])
+	ptLen := len(b) - UpOverhead
+	var nonce []byte
+	if cap(dst) >= ptLen+chacha20poly1305.NonceSize {
+		full := dst[:cap(dst)]
+		nonce = full[len(full)-chacha20poly1305.NonceSize:]
+		clear(nonce[:chacha20poly1305.NonceSize-upRandLen])
+		copy(nonce[chacha20poly1305.NonceSize-upRandLen:], b[:upRandLen])
+	} else {
+		n := upNonce(b[:upRandLen])
+		nonce = n[:]
+	}
+	frame, err := k.up.Open(dst[:0], nonce, b[upHeadLen:], b[:upHeadLen])
 	if err != nil {
 		return nil, false
 	}
@@ -279,10 +375,16 @@ func (k *Keys) SealDownTo(dst []byte, frame []byte) ([]byte, error) {
 
 // OpenDown authenticates and decrypts a sealed downstream frame.
 func (k *Keys) OpenDown(b []byte) ([]byte, bool) {
+	return k.OpenDownTo(nil, b)
+}
+
+// OpenDownTo authenticates and decrypts a sealed downstream frame, reusing dst's
+// backing array when large enough. dst must not overlap b.
+func (k *Keys) OpenDownTo(dst, b []byte) ([]byte, bool) {
 	if k == nil || len(b) < DownOverhead {
 		return nil, false
 	}
-	frame, err := k.down.Open(nil, b[:chacha20poly1305.NonceSize], b[chacha20poly1305.NonceSize:], nil)
+	frame, err := k.down.Open(dst[:0], b[:chacha20poly1305.NonceSize], b[chacha20poly1305.NonceSize:], nil)
 	if err != nil {
 		return nil, false
 	}

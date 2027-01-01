@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -95,6 +96,9 @@ func isHotPacketLogType(packetType uint8) bool {
 		Enums.PACKET_STREAM_DATA_ACK,
 		Enums.PACKET_STREAM_DATA_NACK,
 		Enums.PACKET_STREAM_RESEND,
+		Enums.PACKET_STREAM_SACK,
+		Enums.PACKET_BUNDLED_FRAMES,
+		Enums.PACKET_SESSION_CAPS,
 		Enums.PACKET_PACKED_CONTROL_BLOCKS,
 		Enums.PACKET_PING,
 		Enums.PACKET_PONG:
@@ -168,6 +172,47 @@ func (c *Client) getResolverUDPAddr(conn Connection) (*net.UDPAddr, error) {
 	c.resolverAddrCache[label] = addr
 	c.resolverAddrMu.Unlock()
 	return addr, nil
+}
+
+func (c *Client) getResolverAddrPort(conn Connection) (netip.AddrPort, error) {
+	if c == nil {
+		return netip.AddrPort{}, ErrNoValidConnections
+	}
+
+	label := conn.ResolverLabel
+	if label == "" {
+		label = formatResolverEndpoint(conn.Resolver, conn.ResolverPort)
+	}
+
+	c.resolverAddrMu.RLock()
+	if ap, ok := c.resolverAddrPortCache[label]; ok && ap.IsValid() {
+		c.resolverAddrMu.RUnlock()
+		return ap, nil
+	}
+	c.resolverAddrMu.RUnlock()
+
+	var ap netip.AddrPort
+	if addr, err := netip.ParseAddr(conn.Resolver); err == nil {
+		ap = normalizeAddrPort(netip.AddrPortFrom(addr, uint16(conn.ResolverPort)))
+	} else {
+		resolved, err := net.ResolveUDPAddr("udp", label)
+		if err != nil {
+			return netip.AddrPort{}, err
+		}
+		ap = queryResolverEndpoint(resolved)
+	}
+
+	c.resolverAddrMu.Lock()
+	if existing, ok := c.resolverAddrPortCache[label]; ok && existing.IsValid() {
+		c.resolverAddrMu.Unlock()
+		return existing, nil
+	}
+	if c.resolverAddrPortCache == nil {
+		c.resolverAddrPortCache = make(map[string]netip.AddrPort)
+	}
+	c.resolverAddrPortCache[label] = ap
+	c.resolverAddrMu.Unlock()
+	return ap, nil
 }
 
 // now returns the current time.
@@ -345,6 +390,21 @@ func (c *Client) consumeInboundStreamAck(packetType uint8, packet VpnProto.Packe
 		return false
 	}
 
+	if packetType == Enums.PACKET_STREAM_SACK {
+		arqObj, ok := s.Stream.(*arq.ARQ)
+		if !ok || arqObj == nil {
+			return true
+		}
+		handledAck := arqObj.ReceiveSack(packet.SequenceNum, VpnProto.DecodeSACKBitmap(packet.Payload))
+		if handledAck {
+			c.balancer.NoteStreamProgress(packet.StreamID)
+			if !arqObj.IsClosed() && s.TerminalSince().IsZero() {
+				c.maybeSendSpeculativePull(time.Now(), s)
+			}
+		}
+		return true
+	}
+
 	_, ack_required := Enums.ReverseControlAckFor(packetType)
 	if packetType != Enums.PACKET_STREAM_DATA_ACK && !ack_required {
 		return false
@@ -374,6 +434,9 @@ func (c *Client) consumeInboundStreamAck(packetType uint8, packet VpnProto.Packe
 	}
 
 	if handledAck {
+		if packetType == Enums.PACKET_STREAM_DATA_ACK && !arqObj.IsClosed() && s.TerminalSince().IsZero() {
+			c.maybeSendSpeculativePull(time.Now(), s)
+		}
 		return true
 	}
 
@@ -523,13 +586,17 @@ func (c *Client) handleMissingStreamPacket(packet VpnProto.Packet) bool {
 	}
 
 	if packet.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS ||
+		packet.PacketType == Enums.PACKET_BUNDLED_FRAMES ||
+		packet.PacketType == Enums.PACKET_SESSION_CAPS ||
 		packet.PacketType == Enums.PACKET_PONG ||
 		packet.PacketType == Enums.PACKET_DNS_QUERY_RES {
 		return false
 	}
 
 	// No need to send Response for ACK packets
-	if packet.PacketType == Enums.PACKET_STREAM_DATA_ACK || packet.PacketType == Enums.PACKET_STREAM_DATA_NACK {
+	if packet.PacketType == Enums.PACKET_STREAM_DATA_ACK ||
+		packet.PacketType == Enums.PACKET_STREAM_DATA_NACK ||
+		packet.PacketType == Enums.PACKET_STREAM_SACK {
 		return true
 	}
 
@@ -562,7 +629,9 @@ func (c *Client) ackRecentlyClosedStreamPacket(packet VpnProto.Packet) bool {
 		return false
 	}
 
-	if packet.PacketType == Enums.PACKET_STREAM_DATA_ACK || packet.PacketType == Enums.PACKET_STREAM_DATA_NACK {
+	if packet.PacketType == Enums.PACKET_STREAM_DATA_ACK ||
+		packet.PacketType == Enums.PACKET_STREAM_DATA_NACK ||
+		packet.PacketType == Enums.PACKET_STREAM_SACK {
 		return true
 	}
 
@@ -732,6 +801,12 @@ func (c *Client) BuildConnectionMap() error {
 			if ip := net.ParseIP(resolver.IP); ip != nil {
 				c.resolverAddrMu.Lock()
 				c.resolverAddrCache[label] = &net.UDPAddr{IP: ip, Port: resolver.Port}
+				if addr, err := netip.ParseAddr(resolver.IP); err == nil {
+					if c.resolverAddrPortCache == nil {
+						c.resolverAddrPortCache = make(map[string]netip.AddrPort)
+					}
+					c.resolverAddrPortCache[label] = normalizeAddrPort(netip.AddrPortFrom(addr, uint16(resolver.Port)))
+				}
 				c.resolverAddrMu.Unlock()
 			}
 		}

@@ -8,6 +8,7 @@ package client
 
 import (
 	"math"
+	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,52 @@ type ResolverRecheckResult struct {
 // Backward-compatibility alias
 type resolverRecheckResult = ResolverRecheckResult
 
+type activeResolverEntry struct {
+	conn                Connection
+	addrPort            netip.AddrPort
+	stats               *connectionStats
+	mtuObservedAt       time.Time
+	mtuRTTObservedAt    time.Time
+	burstThroughputKBps float64
+	burstObservedAt     time.Time
+}
+
+func connectionAddrPort(conn Connection) netip.AddrPort {
+	if conn.Resolver != "" && conn.ResolverPort > 0 && conn.ResolverPort <= 65535 {
+		if addr, err := netip.ParseAddr(conn.Resolver); err == nil {
+			return normalizeAddrPort(netip.AddrPortFrom(addr, uint16(conn.ResolverPort)))
+		}
+	}
+	if conn.ResolverLabel != "" {
+		if ap, err := netip.ParseAddrPort(conn.ResolverLabel); err == nil {
+			return normalizeAddrPort(ap)
+		}
+	}
+	return netip.AddrPort{}
+}
+
+func (e *activeResolverEntry) evaluateScore() float64 {
+	var obs CandidateObservationInput
+	if e.stats != nil {
+		obs = e.stats.evaluationObservations()
+	}
+	obs.UploadMTUBytes = e.conn.UploadMTUBytes
+	obs.DownloadMTUBytes = e.conn.DownloadMTUBytes
+	obs.MTUResolveTime = e.conn.MTUResolveTime
+	obs.MTUObservedAt = e.mtuObservedAt
+	obs.MTURTTObservedAt = e.mtuRTTObservedAt
+	obs.BurstThroughputKBps = e.burstThroughputKBps
+	obs.BurstObservedAt = e.burstObservedAt
+	return EvaluateCandidateObservation(obs).CompositeScore
+}
+
+type activeResolverSnapshot struct {
+	conns   []Connection
+	entries []activeResolverEntry
+}
+
+var emptyActiveResolverSnapshot = &activeResolverSnapshot{}
+
 // ResolverPool provides deep encapsulation of resolver candidate lifecycle,
 // capacity bounding, FastStart admission, health recheck leases, and active optimization.
 type ResolverPool struct {
@@ -94,12 +141,55 @@ type ResolverPool struct {
 	activeIDs   []int
 	inactiveIDs []int
 	reserves    reserveSelection
+	activeSnap  atomic.Pointer[activeResolverSnapshot]
 
 	healthRRCounter         atomic.Uint64
 	recoveryFairnessCounter atomic.Uint64
 	onPoolChanged           func()
+	onPoolChangedPtr        atomic.Pointer[func()]
 	checkGeneration         uint64
 	optionalReplacements    uint64
+}
+
+func (p *ResolverPool) activeSnapshot() *activeResolverSnapshot {
+	if p == nil {
+		return emptyActiveResolverSnapshot
+	}
+	if snap := p.activeSnap.Load(); snap != nil {
+		return snap
+	}
+	return emptyActiveResolverSnapshot
+}
+
+func (p *ResolverPool) publishActiveSnapshotLocked() {
+	n := len(p.activeIDs)
+	if n == 0 {
+		p.activeSnap.Store(emptyActiveResolverSnapshot)
+		return
+	}
+	conns := make([]Connection, 0, n)
+	entries := make([]activeResolverEntry, 0, n)
+	for _, id := range p.activeIDs {
+		if id < 0 || id >= len(p.candidates) {
+			continue
+		}
+		cand := &p.candidates[id]
+		snapConn := p.candidateSnapshotLocked(cand)
+		conns = append(conns, snapConn)
+		entries = append(entries, activeResolverEntry{
+			conn:                snapConn,
+			addrPort:            connectionAddrPort(snapConn),
+			stats:               cand.stats,
+			mtuObservedAt:       cand.mtuObservedAt,
+			mtuRTTObservedAt:    cand.mtuRTTObservedAt,
+			burstThroughputKBps: cand.burstThroughputKBps,
+			burstObservedAt:     cand.burstObservedAt,
+		})
+	}
+	p.activeSnap.Store(&activeResolverSnapshot{
+		conns:   conns,
+		entries: entries,
+	})
 }
 
 // SetTargetEndpoints sets the continuing minimum distinct-endpoint coverage goal.
@@ -124,7 +214,7 @@ func (p *ResolverPool) TargetEndpoints() int {
 
 // NewResolverPool initializes an empty ResolverPool with max active capacity.
 func NewResolverPool(maxActive int, log *logger.Logger) *ResolverPool {
-	return &ResolverPool{
+	p := &ResolverPool{
 		maxActive:   maxActive,
 		log:         log,
 		candidates:  make([]poolCandidate, 0),
@@ -132,6 +222,8 @@ func NewResolverPool(maxActive int, log *logger.Logger) *ResolverPool {
 		activeIDs:   make([]int, 0),
 		inactiveIDs: make([]int, 0),
 	}
+	p.activeSnap.Store(emptyActiveResolverSnapshot)
+	return p
 }
 
 // SetConnections loads candidate connections into the pool in StateUntested.
@@ -169,6 +261,7 @@ func (p *ResolverPool) SetConnections(connections []*Connection) {
 		p.indexByKey[copied.Key] = idx
 		p.inactiveIDs = append(p.inactiveIDs, idx)
 	}
+	p.publishActiveSnapshotLocked()
 }
 
 // AddConnection adds a single connection to the pool in StateUntested.
@@ -194,6 +287,7 @@ func (p *ResolverPool) AddConnection(conn *Connection) bool {
 	})
 	p.indexByKey[copied.Key] = idx
 	p.inactiveIDs = append(p.inactiveIDs, idx)
+	p.publishActiveSnapshotLocked()
 	return true
 }
 
@@ -224,6 +318,7 @@ func (p *ResolverPool) SetSessionMTU(uploadMTU, downloadMTU int) {
 	p.syncedUploadMTU = uploadMTU
 	p.syncedDownloadMTU = downloadMTU
 	p.reserves.refreshAt = time.Time{}
+	p.publishActiveSnapshotLocked()
 }
 
 // SessionMTU returns the configured session upload and download MTU.
@@ -245,6 +340,7 @@ func (p *ResolverPool) SetMaxActive(maxActive int) {
 	defer p.mu.Unlock()
 	p.maxActive = maxActive
 	p.reserves.refreshAt = time.Time{}
+	p.publishActiveSnapshotLocked()
 }
 
 // MaxActive returns the maximum active path limit.
@@ -262,9 +358,13 @@ func (p *ResolverPool) ActiveResolvers() []Connection {
 	if p == nil {
 		return nil
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.connectionsByIDsLocked(p.activeIDs)
+	snap := p.activeSnapshot()
+	if len(snap.conns) == 0 {
+		return []Connection{}
+	}
+	out := make([]Connection, len(snap.conns))
+	copy(out, snap.conns)
+	return out
 }
 
 // InactiveConnections returns a snapshot copy of all inactive connections.
@@ -325,9 +425,7 @@ func (p *ResolverPool) ActiveCount() int {
 	if p == nil {
 		return 0
 	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return len(p.activeIDs)
+	return len(p.activeSnapshot().entries)
 }
 
 // TotalCount returns the total number of candidate connections in the pool.
@@ -397,6 +495,7 @@ func (p *ResolverPool) AcquireCandidateForChecking(key string) (Connection, bool
 	cand.conn.checkGeneration = p.checkGeneration
 	cand.conn.LastHealthCheckAt = time.Now()
 	p.syncConnectionFlagsLocked(cand)
+	p.publishActiveSnapshotLocked()
 	return cand.conn, true
 }
 
@@ -419,6 +518,7 @@ func (p *ResolverPool) CancelChecking(lease Connection) {
 		return
 	}
 	p.restoreAfterCheckLocked(cand, StateUntested)
+	p.publishActiveSnapshotLocked()
 }
 
 func (p *ResolverPool) restoreAfterCheckLocked(cand *poolCandidate, fallback CandidateState) {
@@ -502,6 +602,7 @@ func (p *ResolverPool) commitCandidateOutcome(lease Connection, qualified bool, 
 		p.syncConnectionFlagsLocked(cand)
 		p.removeActiveIndexLocked(idx)
 		p.addInactiveIndexLocked(idx)
+		p.publishActiveSnapshotLocked()
 		cb := p.onPoolChanged
 		p.mu.Unlock()
 		if cb != nil {
@@ -512,6 +613,7 @@ func (p *ResolverPool) commitCandidateOutcome(lease Connection, qualified bool, 
 
 	p.moveConnectionStateLocked(idx, true)
 	p.syncConnectionFlagsLocked(cand)
+	p.publishActiveSnapshotLocked()
 	cb := p.onPoolChanged
 	p.mu.Unlock()
 
@@ -532,6 +634,9 @@ func (p *ResolverPool) SetConnectionValidity(key string, valid bool) bool {
 		return false
 	}
 	ok := p.setConnectionValidityLocked(key, valid)
+	if ok {
+		p.publishActiveSnapshotLocked()
+	}
 	cb := p.onPoolChanged
 	p.mu.Unlock()
 
@@ -563,6 +668,9 @@ func (p *ResolverPool) DisableConnectionIfAboveFloor(key string, minActive int) 
 		return false
 	}
 	ok = p.setConnectionValidityLocked(key, false)
+	if ok {
+		p.publishActiveSnapshotLocked()
+	}
 	cb := p.onPoolChanged
 	p.mu.Unlock()
 
@@ -622,6 +730,7 @@ func (p *ResolverPool) SetConnectionStandbyEligible(key string, eligible bool) b
 		cand.state = StateRejected
 	}
 	p.syncConnectionFlagsLocked(cand)
+	p.publishActiveSnapshotLocked()
 	return true
 }
 
@@ -650,6 +759,7 @@ func (p *ResolverPool) SetCheckingMTU(lease Connection, params CandidateMTUParam
 		return false
 	}
 	p.applyCandidateMTULocked(&p.candidates[idx], params)
+	p.publishActiveSnapshotLocked()
 	return true
 }
 
@@ -682,6 +792,7 @@ func (p *ResolverPool) SetConnectionMTU(key string, uploadBytes int, uploadChars
 		DownloadBytes: downloadBytes,
 		ResolveTime:   rtt,
 	})
+	p.publishActiveSnapshotLocked()
 	return true
 }
 
@@ -727,6 +838,7 @@ func (p *ResolverPool) ApplyMTUProbeResult(key string, uploadBytes int, uploadCh
 	if wasValid != active {
 		p.moveConnectionStateLocked(idx, active)
 	}
+	p.publishActiveSnapshotLocked()
 
 	cb := p.onPoolChanged
 	p.mu.Unlock()
@@ -778,6 +890,7 @@ func (p *ResolverPool) AdmitStartupBatch(results []QualifiedResolver) {
 	}
 	if changed {
 		p.optimizeLocked(0)
+		p.publishActiveSnapshotLocked()
 	}
 	cb := p.onPoolChanged
 	p.mu.Unlock()
@@ -801,6 +914,7 @@ func (p *ResolverPool) FinalizeFastStart(qualifiedKeys map[string]struct{}, targ
 		}
 	}
 	p.optimizeLocked(target)
+	p.publishActiveSnapshotLocked()
 	cb := p.onPoolChanged
 	p.mu.Unlock()
 	if cb != nil {
@@ -842,6 +956,7 @@ func (p *ResolverPool) leaseCandidateForRecheckLocked(cand *poolCandidate, now t
 	p.checkGeneration++
 	cand.conn.checkGeneration = p.checkGeneration
 	p.syncConnectionFlagsLocked(cand)
+	p.publishActiveSnapshotLocked()
 	return cand.conn, true
 }
 
@@ -977,6 +1092,7 @@ func (p *ResolverPool) ReleaseRecheck(lease Connection) {
 		fallback = StateRejected
 	}
 	p.restoreAfterCheckLocked(cand, fallback)
+	p.publishActiveSnapshotLocked()
 }
 
 func (p *ResolverPool) endpointKey(conn Connection) EndpointKey {
@@ -1034,6 +1150,7 @@ func (p *ResolverPool) CompleteRecheck(result ResolverRecheckResult) (Connection
 		}
 	}
 	p.syncConnectionFlagsLocked(cand)
+	p.publishActiveSnapshotLocked()
 	retConn := cand.conn
 
 	cb := p.onPoolChanged
@@ -1124,6 +1241,9 @@ func (p *ResolverPool) Optimize(targetEndpoints ...int) bool {
 		target = targetEndpoints[0]
 	}
 	swapped := p.optimizeLocked(target)
+	if swapped {
+		p.publishActiveSnapshotLocked()
+	}
 	cb := p.onPoolChanged
 	p.mu.Unlock()
 
@@ -1318,8 +1438,13 @@ func (p *ResolverPool) SetOnPoolChanged(cb func()) {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.onPoolChanged = cb
+	if cb == nil {
+		p.onPoolChangedPtr.Store(nil)
+	} else {
+		p.onPoolChangedPtr.Store(&cb)
+	}
+	p.mu.Unlock()
 }
 
 // notifyRankingsChanged schedules a fresh ranking snapshot after live observations.
@@ -1328,11 +1453,8 @@ func (p *ResolverPool) notifyRankingsChanged() {
 	if p == nil {
 		return
 	}
-	p.mu.RLock()
-	cb := p.onPoolChanged
-	p.mu.RUnlock()
-	if cb != nil {
-		cb()
+	if ptr := p.onPoolChangedPtr.Load(); ptr != nil && *ptr != nil {
+		(*ptr)()
 	}
 }
 
@@ -1428,6 +1550,28 @@ func (p *ResolverPool) statsForKey(key string) *connectionStats {
 		return nil
 	}
 	return p.candidates[idx].stats
+}
+
+func (p *ResolverPool) entryForKey(key string) activeResolverEntry {
+	if p == nil {
+		return activeResolverEntry{}
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	idx, ok := p.indexByKey[key]
+	if !ok || idx < 0 || idx >= len(p.candidates) {
+		return activeResolverEntry{}
+	}
+	cand := &p.candidates[idx]
+	return activeResolverEntry{
+		conn:                p.candidateSnapshotLocked(cand),
+		stats:               cand.stats,
+		mtuObservedAt:       cand.mtuObservedAt,
+		mtuRTTObservedAt:    cand.mtuRTTObservedAt,
+		burstThroughputKBps: cand.burstThroughputKBps,
+		burstObservedAt:     cand.burstObservedAt,
+	}
 }
 
 // CalculateConnectionScore returns the composite score for a candidate connection.

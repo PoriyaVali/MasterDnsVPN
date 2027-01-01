@@ -271,3 +271,64 @@ func TestNoAuthorizerAdmitsEveryone(t *testing.T) {
 		t.Error("removing the authorizer did not restore admit-all")
 	}
 }
+
+func TestOnlineAddressesConcurrentNoteEvictAndTraffic(t *testing.T) {
+	var o onlineAddrs
+	base := time.Now()
+	const workers = 4
+	const iters = 250
+	const bytesPerOp = int64(128)
+
+	pinned := o.noteAndPin("device-pin", base, 0)
+	if pinned == nil {
+		t.Fatal("noteAndPin returned nil")
+	}
+
+	done := make(chan struct{}, workers)
+	for w := range workers {
+		go func(id int) {
+			defer func() { done <- struct{}{} }()
+			addr := clientAddr{text: "198.51.100." + string(rune('1'+id))}
+			for i := range iters {
+				now := base.Add(time.Duration(i) * time.Millisecond)
+				if !pinned.evicted.Load() {
+					pinned.lastNs.Store(now.UnixNano())
+					pinned.bytes.Add(bytesPerOp)
+				} else if u := o.noteAndPin("device-pin", now, bytesPerOp); u != nil {
+					_ = u.bytes.Load()
+				}
+				o.noteClientAddr(addr, now, bytesPerOp)
+				_ = o.has("device-pin", now)
+			}
+		}(w)
+	}
+	for range workers {
+		<-done
+	}
+
+	got := o.traffic(base.Add(time.Second), true)
+	var total int64
+	for _, n := range got {
+		total += n
+	}
+	want := int64(workers*iters*2) * bytesPerOp
+	if total != want {
+		t.Fatalf("total traffic = %d, want %d (map=%v)", total, want, got)
+	}
+
+	// Expire and verify evicted flag invalidates the cached pointer.
+	o.traffic(base.Add(onlineAddrTTL+2*time.Second), true)
+	if !pinned.evicted.Load() {
+		t.Fatal("expected pinned addrUse to be marked evicted after TTL")
+	}
+	rePinned := o.noteAndPin("device-pin", base.Add(onlineAddrTTL+3*time.Second), 77)
+	if rePinned == nil || rePinned == pinned {
+		t.Fatalf("expected new addrUse after eviction, got %v", rePinned)
+	}
+	if rePinned.evicted.Load() {
+		t.Fatal("re-pinned addrUse should not be evicted")
+	}
+	if got := o.traffic(base.Add(onlineAddrTTL+3*time.Second), true)["device-pin"]; got != 77 {
+		t.Fatalf("re-pinned traffic = %d, want 77", got)
+	}
+}

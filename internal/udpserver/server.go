@@ -127,9 +127,10 @@ type request struct {
 }
 
 type postSessionValidation struct {
-	record   *sessionRuntimeView
-	response []byte
-	ok       bool
+	record    *sessionRuntimeView
+	rawRecord *sessionRecord
+	response  []byte
+	ok        bool
 }
 
 func New(cfg config.ServerConfig, log *logger.Logger, codec *security.Codec) *Server {
@@ -222,6 +223,7 @@ func NewWithUserRateLimiter(cfg config.ServerConfig, log *logger.Logger, codec *
 	// retransmitted inits for one session reach several workers at once, and
 	// each used to write the record's callback while another could read it.
 	server.sessions.streamCleanup = server.cleanupStreamArtifacts
+	server.sessions.onTXReady = server.wakeHeldLongPoll
 	return server
 }
 
@@ -233,7 +235,7 @@ func NewWithUserRateLimiter(cfg config.ServerConfig, log *logger.Logger, codec *
 // ⚠️ Each queued request holds its buffer until a worker answers it. At the old
 // 64KB per buffer a full request queue (16384 by default) pinned a gigabyte of
 // memory - reachable by anyone able to send this port a flood of datagrams.
-const maxDNSQueryDatagram = 4096
+const maxDNSQueryDatagram = 1024
 
 func udpReadBufferSize(configured int) int {
 	if configured <= 0 || configured > maxDNSQueryDatagram {

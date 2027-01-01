@@ -180,11 +180,20 @@ func (s *Server) replayEarlyStreamData(record *sessionRecord, streamID uint16) {
 	}
 }
 
-// sessionCaps is what this node tells each new session it supports.
-func (s *Server) sessionCaps() uint8 {
-	var caps uint8
+// sessionCapsFor is what this node tells each new session it supports.
+// CompactV2 is only advertised for V2 sessions because it relies on AEAD.
+func (s *Server) sessionCapsFor(v2 bool) uint8 {
+	caps := VpnProto.SessionCapSACK | VpnProto.SessionCapBundling | VpnProto.SessionCapLongPoll
 	if s.earlyData {
 		caps |= VpnProto.SessionCapEarlyData
 	}
+	if v2 {
+		caps |= VpnProto.SessionCapCompactV2
+	}
 	return caps
+}
+
+// sessionCaps is what this node tells each new session it supports.
+func (s *Server) sessionCaps() uint8 {
+	return s.sessionCapsFor(false)
 }

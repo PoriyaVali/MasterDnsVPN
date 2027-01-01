@@ -229,6 +229,7 @@ func buildPacketFlags() [256]uint8 {
 		Enums.PACKET_ERROR_DROP,
 		Enums.PACKET_MTU_UP_REQ,
 		Enums.PACKET_MTU_DOWN_RES,
+		Enums.PACKET_SESSION_CAPS,
 	}
 
 	for _, packetType := range validOnly {
@@ -241,6 +242,7 @@ func buildPacketFlags() [256]uint8 {
 		Enums.PACKET_STREAM_DATA,
 		Enums.PACKET_STREAM_DATA_ACK,
 		Enums.PACKET_STREAM_DATA_NACK,
+		Enums.PACKET_STREAM_SACK,
 		Enums.PACKET_STREAM_RESEND,
 		Enums.PACKET_STREAM_CLOSE_WRITE,
 		Enums.PACKET_STREAM_CLOSE_WRITE_ACK,
@@ -307,6 +309,7 @@ func buildPacketFlags() [256]uint8 {
 		Enums.PACKET_STREAM_DATA,
 		Enums.PACKET_STREAM_RESEND,
 		Enums.PACKET_PACKED_CONTROL_BLOCKS,
+		Enums.PACKET_BUNDLED_FRAMES,
 		Enums.PACKET_DNS_QUERY_REQ,
 		Enums.PACKET_DNS_QUERY_RES,
 		Enums.PACKET_MTU_UP_REQ,

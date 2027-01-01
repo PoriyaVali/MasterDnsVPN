@@ -8,6 +8,7 @@
 package domainmatcher
 
 import (
+	"bytes"
 	"sort"
 	"strings"
 
@@ -22,6 +23,15 @@ const (
 	ActionNoData
 	ActionProcess
 )
+
+type WireDecision struct {
+	Action       Action
+	Reason       string
+	BaseDomain   string
+	Labels       []byte
+	HasLabels    bool
+	QuestionType uint16
+}
 
 type Decision struct {
 	Action       Action
@@ -132,6 +142,148 @@ func (m *Matcher) Match(parsed DnsParser.LitePacket) Decision {
 		BaseDomain:   baseDomain,
 		Labels:       labels,
 		QuestionType: q0.Type,
+	}
+}
+
+// MatchWire matches a parsed DNS wire request against allowed domains without
+// allocating strings or slices on the common uncompressed ASCII label path.
+func (m *Matcher) MatchWire(packet []byte, parsed DnsParser.WireRequest, labelsDst []byte) WireDecision {
+	if !parsed.HasQuestion {
+		return WireDecision{Action: ActionFormatError, Reason: "missing-question"}
+	}
+	wireName := packet[parsed.QuestionNameStart:parsed.QuestionNameEnd]
+	if parsed.NameHasPointer || bytes.IndexByte(wireName, '.') >= 0 {
+		lite, err := parsed.ToLitePacket(packet)
+		if err != nil {
+			return WireDecision{Action: ActionFormatError, Reason: "missing-question"}
+		}
+		d := m.Match(lite)
+		var out []byte
+		if d.Labels != "" {
+			out = append(labelsDst[:0], d.Labels...)
+		}
+		return WireDecision{
+			Action:       d.Action,
+			Reason:       d.Reason,
+			BaseDomain:   d.BaseDomain,
+			Labels:       out,
+			HasLabels:    d.Labels != "",
+			QuestionType: d.QuestionType,
+		}
+	}
+
+	type labelSpan struct{ start, end uint16 }
+	var spans [128]labelSpan
+	n := 0
+	offset := parsed.QuestionNameStart
+	for offset < parsed.QuestionNameEnd {
+		length := int(packet[offset])
+		if length == 0 {
+			break
+		}
+		offset++
+		end := offset + length
+		if end > parsed.QuestionNameEnd || n >= len(spans) {
+			return WireDecision{Action: ActionFormatError, Reason: "missing-question"}
+		}
+		spans[n] = labelSpan{start: uint16(offset), end: uint16(end)}
+		n++
+		offset = end
+	}
+	if n == 0 {
+		return WireDecision{Action: ActionFormatError, Reason: "empty-qname"}
+	}
+
+	node := m.root
+	matchedIdx := -1
+	baseDomain := ""
+	if node != nil {
+		var lower [64]byte
+		for i := n - 1; i >= 0; i-- {
+			sp := spans[i]
+			l := int(sp.end - sp.start)
+			for j := range l {
+				ch := packet[int(sp.start)+j]
+				if ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				lower[j] = ch
+			}
+			child := node.children[string(lower[:l])]
+			if child == nil {
+				break
+			}
+			node = child
+			if node.domain != "" {
+				baseDomain = node.domain
+				matchedIdx = i
+			}
+		}
+	}
+
+	if matchedIdx < 0 {
+		return WireDecision{
+			Action:       ActionNoData,
+			Reason:       "unauthorized-domain",
+			QuestionType: parsed.QuestionType,
+		}
+	}
+
+	if parsed.QuestionType != Enums.DNS_RECORD_TYPE_TXT {
+		return WireDecision{
+			Action:       ActionNoData,
+			Reason:       "unsupported-qtype",
+			BaseDomain:   baseDomain,
+			HasLabels:    matchedIdx > 0,
+			QuestionType: parsed.QuestionType,
+		}
+	}
+
+	if matchedIdx == 0 {
+		return WireDecision{
+			Action:       ActionNoData,
+			Reason:       "missing-vpn-labels",
+			BaseDomain:   baseDomain,
+			QuestionType: parsed.QuestionType,
+		}
+	}
+
+	out := labelsDst[:0]
+	for i := range matchedIdx {
+		sp := spans[i]
+		for j := int(sp.start); j < int(sp.end); j++ {
+			ch := packet[j]
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			out = append(out, ch)
+		}
+	}
+	if len(out) == 0 {
+		return WireDecision{
+			Action:       ActionNoData,
+			Reason:       "missing-vpn-labels",
+			BaseDomain:   baseDomain,
+			QuestionType: parsed.QuestionType,
+		}
+	}
+	if len(out) < m.minLabelLength {
+		return WireDecision{
+			Action:       ActionNoData,
+			Reason:       "labels-too-short",
+			BaseDomain:   baseDomain,
+			Labels:       out,
+			HasLabels:    true,
+			QuestionType: parsed.QuestionType,
+		}
+	}
+	return WireDecision{
+		Action:       ActionProcess,
+		Reason:       "matched-vpn-domain",
+		BaseDomain:   baseDomain,
+		Labels:       out,
+		HasLabels:    true,
+		QuestionType: parsed.QuestionType,
 	}
 }
 

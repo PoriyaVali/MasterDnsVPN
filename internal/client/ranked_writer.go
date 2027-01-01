@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"masterdnsvpn-go/internal/config"
@@ -46,11 +47,12 @@ type RankedPersistenceWriter struct {
 	flushCh      chan rankedFlush
 	closeCh      chan struct{}
 	doneCh       chan struct{}
-	isDirty      bool
-	dirtySeq     uint64
-	firstDirtyAt time.Time
-	closed       bool
-	stopOnce     sync.Once
+	isDirty        bool
+	dirtyPublished atomic.Bool
+	dirtySeq       uint64
+	firstDirtyAt   time.Time
+	closed         bool
+	stopOnce       sync.Once
 }
 
 type rankedFlush struct {
@@ -102,11 +104,11 @@ func newRankedPersistenceWriter(cfg RankedPersistenceConfig, log *logger.Logger,
 }
 
 func (w *RankedPersistenceWriter) NotifyDirty() {
-	if w == nil || !w.cfg.Enabled || w.cfg.ResolversPath == "" {
+	if w == nil || !w.cfg.Enabled || w.cfg.ResolversPath == "" || w.dirtyPublished.Load() {
 		return
 	}
 	w.mu.Lock()
-	if w.closed {
+	if w.closed || w.dirtyPublished.Load() {
 		w.mu.Unlock()
 		return
 	}
@@ -115,6 +117,7 @@ func (w *RankedPersistenceWriter) NotifyDirty() {
 	if w.firstDirtyAt.IsZero() {
 		w.firstDirtyAt = time.Now()
 	}
+	w.dirtyPublished.Store(true)
 	w.mu.Unlock()
 	select {
 	case w.notifyCh <- struct{}{}:
@@ -176,6 +179,7 @@ func (w *RankedPersistenceWriter) run() {
 			// Reusing the old deadline would cause immediate snapshot loops
 			// once continuous live observations exceed MaxDirtyWait.
 			w.firstDirtyAt = time.Time{}
+			w.dirtyPublished.Store(false)
 		}
 		w.mu.Unlock()
 		if !dirty {
@@ -238,6 +242,7 @@ func (w *RankedPersistenceWriter) run() {
 				if w.dirtySeq == result.revision {
 					w.isDirty = false
 					w.firstDirtyAt = time.Time{}
+					w.dirtyPublished.Store(false)
 				}
 				backoff = w.cfg.RetryBackoff
 				retryAt = time.Time{}

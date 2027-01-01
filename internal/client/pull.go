@@ -30,27 +30,133 @@ import (
 // just sent sooner. On a 120 ms path with 2% loss, depth 128 took the same
 // download from ~45 to ~92 KiB/s.
 
-// pullDepth is the number of queries to keep in flight while data flows; <= 0
-// turns pulling off.
+// pullDepth is the configured base number of queries to keep in flight while
+// data flows; <= 0 turns pulling off.
 func (c *Client) pullDepth() int {
 	return c.cfg.PullPipelineDepth
 }
 
-// notePulledData runs for every data packet the server sent. It sends one
-// more poll while fewer than pullDepth queries are in flight, counting polls
-// handed to the encoder but not yet on the wire.
+// effectivePullDepth scales the auto-derived pull pipeline depth up toward
+// min(ceiling, cwndSum) on healthy multi-resolver pools, keeps base as the
+// floor under ordinary loss or single-resolver paths, and backs down only
+// when genuine Vegas bufferbloat is detected.
+func (c *Client) effectivePullDepth(now time.Time) int {
+	base := c.cfg.PullPipelineDepth
+	if base <= 0 {
+		return 0
+	}
+	if !c.cfg.AutoPullPipelineDepth() || c.balancer == nil || c.queries == nil {
+		return base
+	}
+	ceiling := 8 * c.cfg.RX_TX_Workers
+	if c.hasServerCap(VpnProto.SessionCapSACK) {
+		ceiling = 12 * c.cfg.RX_TX_Workers
+	}
+	if ceiling < base {
+		ceiling = base
+	}
+	if ceiling > 256 {
+		ceiling = 256
+	}
+	cwndSum, answeringCount, anyCongested := c.balancer.AggregateActiveCWND(now)
+	if answeringCount == 0 {
+		return base
+	}
+	lossRatio, samples := c.effectiveRecentLoss()
+	if anyCongested {
+		target := cwndSum
+		minFloor := base / 2
+		if minFloor < 24 {
+			minFloor = 24
+		}
+		if target < minFloor {
+			target = minFloor
+		}
+		if target > base {
+			target = base
+		}
+		return target
+	}
+	if samples >= minAdaptiveLossSamples && lossRatio >= 0.15 {
+		target := cwndSum
+		minFloor := base * 3 / 4
+		if minFloor < 32 {
+			minFloor = 32
+		}
+		if target < minFloor {
+			target = minFloor
+		}
+		if target > base {
+			target = base
+		}
+		return target
+	}
+	target := base
+	if answeringCount >= 2 && (samples < minAdaptiveLossSamples || lossRatio < 0.08) {
+		if cwndSum > target {
+			target = cwndSum
+		}
+	}
+	if target > ceiling {
+		target = ceiling
+	}
+	return target
+}
+
+// notePulledData runs for every data packet the server sent. It sends up to two
+// polls while fewer than effectivePullDepth queries are in flight (one replaces
+// the query just answered and one grows the pipeline by +1, doubling per RTT
+// like slow start), counting polls handed to the encoder but not yet on the wire.
 func (c *Client) notePulledData(packetType uint8, now time.Time) {
 	if packetType != Enums.PACKET_STREAM_DATA && packetType != Enums.PACKET_STREAM_RESEND {
 		return
 	}
-	depth := c.pullDepth()
+	depth := c.effectivePullDepth(now)
 	if depth <= 0 || c.queries == nil || !c.SessionReady() {
 		return
 	}
-	if int64(c.queries.inFlight(now))+c.pullsQueued.Load() >= int64(depth) {
+	active := int64(c.queries.inFlight(now)) + c.pullsQueued.Load()
+	remaining := int64(depth) - active
+	if remaining <= 0 {
 		return
 	}
-	c.sendPull()
+	burst := 2
+	if c.hasServerCap(VpnProto.SessionCapSACK) && active >= 2 && remaining > 4 {
+		lossRatio, samples := c.effectiveRecentLoss()
+		if samples < minAdaptiveLossSamples || lossRatio < 0.08 {
+			burst = 4
+		}
+	}
+	if remaining < int64(burst) {
+		burst = int(remaining)
+	}
+	for i := 0; i < burst; i++ {
+		c.sendPull(false)
+	}
+}
+
+// maybeSendSpeculativePull emits one single-copy poll right after an upload
+// DATA_ACK retires a pending packet when nothing else is in flight or queued,
+// so an interactive server reply does not wait for the next periodic ping.
+func (c *Client) maybeSendSpeculativePull(now time.Time, s *Stream_client) {
+	if c == nil || !c.SessionReady() || c.pullDepth() <= 0 || c.queries == nil || c.plannerQueue == nil {
+		return
+	}
+	if s != nil {
+		if !s.TerminalSince().IsZero() {
+			return
+		}
+		if s.txQueue != nil && s.txQueue.FastSize() > 0 {
+			return
+		}
+	}
+	if len(c.plannerQueue) > 0 {
+		return
+	}
+	if int64(c.queries.inFlight(now))+c.pullsQueued.Load() > 0 {
+		return
+	}
+	c.sendPull(true)
 }
 
 // sendPull hands one PING straight to the encoder.
@@ -63,8 +169,19 @@ func (c *Client) notePulledData(packetType uint8, now time.Time) {
 //
 // One query, not duplicated: a pull only has to reach the server, and a lost
 // one is replaced by the next data packet's.
-func (c *Client) sendPull() {
-	payload, err := c.sessionPingPayload()
+func (c *Client) sendPull(longPoll bool) {
+	if c == nil || c.plannerQueue == nil {
+		return
+	}
+	var payload []byte
+	var err error
+	isLongPoll := false
+	if longPoll && c.hasServerCap(VpnProto.SessionCapLongPoll) && c.sessionKeys.Load() != nil {
+		payload, err = c.longPollPingPayload(15)
+		isLongPoll = true
+	} else {
+		payload, err = c.sessionPingPayload()
+	}
 	if err != nil {
 		return
 	}
@@ -82,6 +199,7 @@ func (c *Client) sendPull() {
 		},
 		dupCount: 1,
 		pull:     true,
+		longPoll: isLongPoll,
 	}
 	c.pullsQueued.Add(1)
 	select {

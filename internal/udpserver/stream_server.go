@@ -41,6 +41,7 @@ type Stream_server struct {
 	TargetHost   string
 	TargetPort   uint16
 	Connected    bool
+	session      *sessionRecord
 	onClosed     func(uint16, time.Time, string)
 	log          arq.Logger
 }
@@ -75,6 +76,52 @@ func (s *Stream_server) enqueueInboundData(packetType uint8, sequenceNum uint16,
 	}
 
 	return s.ARQ.ReceiveDataForReply(sequenceNum, payload)
+}
+
+// HasPendingTX reports whether the stream currently has queued outbound packets.
+func (s *Stream_server) HasPendingTX() bool {
+	return s != nil && s.TXQueue != nil && s.TXQueue.FastSize() > 0
+}
+
+// PushOrReplaceSACK replaces any queued SACK for this stream with the latest
+// cumulative ACK + 64-bit bitmap.
+func (s *Stream_server) PushOrReplaceSACK(priority int, cumAck uint16, payload []byte) bool {
+	s.mu.Lock()
+	s.LastActivity = time.Now()
+	s.mu.Unlock()
+
+	priority = Enums.NormalizePacketPriority(Enums.PACKET_STREAM_SACK, priority)
+	key := Enums.PacketTypeStreamKey(s.ID, Enums.PACKET_STREAM_SACK)
+
+	pkt := getTXPacketFromPool()
+	pkt.PacketType = Enums.PACKET_STREAM_SACK
+	pkt.SequenceNum = cumAck
+	pkt.FragmentID = 0
+	pkt.TotalFragments = 0
+	pkt.CompressionType = 0
+	pkt.Payload = payload
+	pkt.CreatedAt = time.Now()
+	pkt.TTL = 0
+
+	s.txQueueMu.Lock()
+	if s.txClosed {
+		s.txQueueMu.Unlock()
+		putTXPacketToPool(pkt)
+		return false
+	}
+	if old, removed := s.TXQueue.RemoveByKey(key); removed {
+		putTXPacketToPool(old)
+	}
+	ok := s.TXQueue.Push(priority, key, pkt)
+	s.txQueueMu.Unlock()
+	if !ok {
+		putTXPacketToPool(pkt)
+		return false
+	}
+	if s.session != nil && s.session.hasHeldPoll.Load() {
+		s.session.triggerLongPollWake()
+	}
+	return true
 }
 
 // PushTXPacket implements arq.PacketEnqueuer.
@@ -147,7 +194,9 @@ func (s *Stream_server) PushTXPacket(priority int, packetType uint8, sequenceNum
 
 	s.txQueueMu.Unlock()
 
-	// Notify session that this stream is active (handled by the caller or session management)
+	if s.session != nil && s.session.hasHeldPoll.Load() {
+		s.session.triggerLongPollWake()
+	}
 	return true
 }
 
@@ -219,6 +268,24 @@ func (s *Stream_server) FastTXQueueSize() int {
 	}
 
 	return s.TXQueue.FastSize()
+}
+
+func (s *Stream_server) PeekNextTXPacket() (packetType uint8, payloadLen int, fragID uint8, totalFrags uint8, compType uint8, ok bool) {
+	if s == nil || s.TXQueue == nil {
+		return 0, 0, 0, 0, 0, false
+	}
+	s.txQueueMu.Lock()
+	pkt, _, exists := s.TXQueue.Peek()
+	if exists && pkt != nil {
+		packetType = pkt.PacketType
+		payloadLen = len(pkt.Payload)
+		fragID = pkt.FragmentID
+		totalFrags = pkt.TotalFragments
+		compType = pkt.CompressionType
+		ok = true
+	}
+	s.txQueueMu.Unlock()
+	return packetType, payloadLen, fragID, totalFrags, compType, ok
 }
 
 func (s *Stream_server) PopNextTXPacket() (*serverStreamTXPacket, int, bool) {

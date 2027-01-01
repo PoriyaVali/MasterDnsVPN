@@ -51,6 +51,7 @@ var (
 	label     = flag.String("label", "", "label for the JSON result")
 	jsonOut   = flag.String("json", "", "append the result as one JSON line here")
 	srvEnv    = flag.String("srvenv", "", "extra environment for the node only, comma separated (GOMAXPROCS=1)")
+	downMTU   = flag.Int("down-mtu", 512, "client MAX_DOWNLOAD_MTU")
 )
 
 const clientConfig = `PROTOCOL_TYPE = "SOCKS5"
@@ -68,7 +69,7 @@ RESOLVER_BALANCING_STRATEGY = 3
 PACKET_DUPLICATION_COUNT = 3
 SETUP_PACKET_DUPLICATION_COUNT = 5
 MAX_UPLOAD_MTU = 150
-MAX_DOWNLOAD_MTU = 512
+MAX_DOWNLOAD_MTU = %d
 MAX_PACKETS_PER_BATCH = 32
 RX_TX_WORKERS = 24
 MTU_TEST_TIMEOUT = 1.5
@@ -579,7 +580,7 @@ func main() {
 		dir := filepath.Join(tmp, strconv.Itoa(i))
 		must(os.MkdirAll(dir, 0o700))
 		p := freePort("tcp")
-		must(os.WriteFile(filepath.Join(dir, "client_config.toml"), []byte(fmt.Sprintf(clientConfig, uuidFor(i), p, *extra)), 0o600))
+		must(os.WriteFile(filepath.Join(dir, "client_config.toml"), []byte(fmt.Sprintf(clientConfig, uuidFor(i), p, *downMTU, *extra)), 0o600))
 		must(os.WriteFile(filepath.Join(dir, "client_resolvers.txt"), []byte(strings.Join(lines, "\n")+"\n"), 0o600))
 		cfg, err := config.LoadClientConfig(filepath.Join(dir, "client_config.toml"))
 		must(err)

@@ -28,6 +28,7 @@ func (m *packedTestClientContext) IsSessionReady() bool {
 func (m *packedTestClientContext) ResponseMode() uint8 { return 0 }
 func (m *packedTestClientContext) NotifyPacket(packetType uint8, isInbound bool) {
 }
+func (m *packedTestClientContext) NotePulledData(packetType uint8) {}
 func (m *packedTestClientContext) PreprocessInboundPacket(packet VpnProto.Packet) bool {
 	m.preprocessCalls++
 	return m.preprocessStop

@@ -8,24 +8,57 @@
 package mlq
 
 import (
-	"container/list"
 	"math/bits"
 	"sync"
 	"sync/atomic"
 )
 
+const mlqMaxFreeNodes = 256
+
+type mlqNode[T any] struct {
+	prev *mlqNode[T]
+	next *mlqNode[T]
+	key  uint64
+	item T
+}
+
 type PriorityQueue[T any] struct {
-	items *list.List
+	head *mlqNode[T]
+	tail *mlqNode[T]
+	len  int
+}
+
+func (q *PriorityQueue[T]) pushBack(n *mlqNode[T]) {
+	n.prev = q.tail
+	n.next = nil
+	if q.tail != nil {
+		q.tail.next = n
+	} else {
+		q.head = n
+	}
+	q.tail = n
+	q.len++
+}
+
+func (q *PriorityQueue[T]) remove(n *mlqNode[T]) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		q.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		q.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+	q.len--
 }
 
 type censusEntry[T any] struct {
 	priority int
-	elem     *list.Element
-}
-
-type queueEntry[T any] struct {
-	key  uint64
-	item T
+	node     *mlqNode[T]
 }
 
 // MultiLevelQueue is a thread-safe, multi-priority queue.
@@ -33,9 +66,11 @@ type queueEntry[T any] struct {
 type MultiLevelQueue[T any] struct {
 	mu sync.RWMutex
 
-	queues   [6]PriorityQueue[T]
-	bitmask  uint16
-	fastSize atomic.Int32
+	queues    [6]PriorityQueue[T]
+	bitmask   uint16
+	fastSize  atomic.Int32
+	freeHead  *mlqNode[T]
+	freeCount int
 
 	// O(1) existence and direct removal by key.
 	census map[uint64]censusEntry[T]
@@ -47,13 +82,36 @@ type MultiLevelQueue[T any] struct {
 const mlqCensusHint = 16
 
 func New[T any](initialCapacity int) *MultiLevelQueue[T] {
-	m := &MultiLevelQueue[T]{
+	return &MultiLevelQueue[T]{
 		census: make(map[uint64]censusEntry[T], min(initialCapacity, mlqCensusHint)),
 	}
-	for i := range m.queues {
-		m.queues[i].items = list.New()
+}
+
+func (m *MultiLevelQueue[T]) allocNodeLocked(key uint64, item T) *mlqNode[T] {
+	if n := m.freeHead; n != nil {
+		m.freeHead = n.next
+		m.freeCount--
+		n.prev = nil
+		n.next = nil
+		n.key = key
+		n.item = item
+		return n
 	}
-	return m
+	return &mlqNode[T]{key: key, item: item}
+}
+
+func (m *MultiLevelQueue[T]) releaseNodeLocked(n *mlqNode[T]) {
+	var zero T
+	n.item = zero
+	n.key = 0
+	n.prev = nil
+	if m.freeCount < mlqMaxFreeNodes {
+		n.next = m.freeHead
+		m.freeHead = n
+		m.freeCount++
+		return
+	}
+	n.next = nil
 }
 
 func (m *MultiLevelQueue[T]) Push(priority int, key uint64, item T) bool {
@@ -68,13 +126,11 @@ func (m *MultiLevelQueue[T]) Push(priority int, key uint64, item T) bool {
 		priority = 3
 	}
 
-	elem := m.queues[priority].items.PushBack(queueEntry[T]{
-		key:  key,
-		item: item,
-	})
+	node := m.allocNodeLocked(key, item)
+	m.queues[priority].pushBack(node)
 	m.census[key] = censusEntry[T]{
 		priority: priority,
-		elem:     elem,
+		node:     node,
 	}
 	m.bitmask |= (1 << uint(priority))
 	m.fastSize.Add(1)
@@ -99,11 +155,8 @@ func (m *MultiLevelQueue[T]) Peek() (T, int, bool) {
 	tempMask := m.bitmask
 	for tempMask != 0 {
 		priority := bits.TrailingZeros16(tempMask)
-		q := &m.queues[priority]
-		front := q.items.Front()
-		if front != nil {
-			entry := front.Value.(queueEntry[T])
-			return entry.item, priority, true
+		if front := m.queues[priority].head; front != nil {
+			return front.item, priority, true
 		}
 		tempMask &= ^(1 << uint(priority))
 	}
@@ -116,20 +169,22 @@ func (m *MultiLevelQueue[T]) popLocked() (T, int, bool) {
 	for m.bitmask != 0 {
 		priority := bits.TrailingZeros16(m.bitmask)
 		q := &m.queues[priority]
-		front := q.items.Front()
+		front := q.head
 		if front == nil {
 			m.bitmask &= ^(1 << uint(priority))
 			continue
 		}
 
-		entry := front.Value.(queueEntry[T])
-		q.items.Remove(front)
-		delete(m.census, entry.key)
+		item := front.item
+		key := front.key
+		q.remove(front)
+		delete(m.census, key)
+		m.releaseNodeLocked(front)
 		m.fastSize.Add(-1)
-		if q.items.Len() == 0 {
+		if q.len == 0 {
 			m.bitmask &= ^(1 << uint(priority))
 		}
-		return entry.item, priority, true
+		return item, priority, true
 	}
 
 	return zero, 0, false
@@ -141,14 +196,10 @@ func (m *MultiLevelQueue[T]) Get(key uint64) (T, bool) {
 
 	var zero T
 	entry, exists := m.census[key]
-	if !exists || entry.elem == nil {
+	if !exists || entry.node == nil {
 		return zero, false
 	}
-	value, ok := entry.elem.Value.(queueEntry[T])
-	if !ok {
-		return zero, false
-	}
-	return value.item, true
+	return entry.node.item, true
 }
 
 func (m *MultiLevelQueue[T]) RemoveByKey(key uint64) (T, bool) {
@@ -157,23 +208,20 @@ func (m *MultiLevelQueue[T]) RemoveByKey(key uint64) (T, bool) {
 
 	var zero T
 	entry, exists := m.census[key]
-	if !exists || entry.elem == nil || entry.priority < 0 || entry.priority >= len(m.queues) {
+	if !exists || entry.node == nil || entry.priority < 0 || entry.priority >= len(m.queues) {
 		return zero, false
 	}
 
-	value, ok := entry.elem.Value.(queueEntry[T])
-	if !ok {
-		return zero, false
-	}
-
+	item := entry.node.item
 	q := &m.queues[entry.priority]
-	q.items.Remove(entry.elem)
+	q.remove(entry.node)
 	delete(m.census, key)
+	m.releaseNodeLocked(entry.node)
 	m.fastSize.Add(-1)
-	if q.items.Len() == 0 {
+	if q.len == 0 {
 		m.bitmask &= ^(1 << uint(entry.priority))
 	}
-	return value.item, true
+	return item, true
 }
 
 func (m *MultiLevelQueue[T]) Count(priority int) int {
@@ -183,7 +231,7 @@ func (m *MultiLevelQueue[T]) Count(priority int) int {
 	if priority < 0 || priority >= len(m.queues) {
 		return 0
 	}
-	return m.queues[priority].items.Len()
+	return m.queues[priority].len
 }
 
 func (m *MultiLevelQueue[T]) Size() int {
@@ -204,13 +252,18 @@ func (m *MultiLevelQueue[T]) Clear(callback func(T)) {
 	defer m.mu.Unlock()
 
 	for i := range m.queues {
-		if callback != nil {
-			for elem := m.queues[i].items.Front(); elem != nil; elem = elem.Next() {
-				entry := elem.Value.(queueEntry[T])
-				callback(entry.item)
+		q := &m.queues[i]
+		for node := q.head; node != nil; {
+			next := node.next
+			if callback != nil {
+				callback(node.item)
 			}
+			m.releaseNodeLocked(node)
+			node = next
 		}
-		m.queues[i].items.Init()
+		q.head = nil
+		q.tail = nil
+		q.len = 0
 	}
 	clear(m.census)
 	m.bitmask = 0
@@ -239,24 +292,26 @@ func (m *MultiLevelQueue[T]) PopIf(priority int, predicate func(T) bool, keyExtr
 	}
 
 	q := &m.queues[priority]
-	front := q.items.Front()
+	front := q.head
 	if front == nil {
 		m.bitmask &= ^(1 << uint(priority))
 		return zero, false
 	}
 
-	entry := front.Value.(queueEntry[T])
-	if predicate != nil && !predicate(entry.item) {
+	if predicate != nil && !predicate(front.item) {
 		return zero, false
 	}
 
-	q.items.Remove(front)
-	delete(m.census, entry.key)
+	item := front.item
+	key := front.key
+	q.remove(front)
+	delete(m.census, key)
+	m.releaseNodeLocked(front)
 	m.fastSize.Add(-1)
-	if q.items.Len() == 0 {
+	if q.len == 0 {
 		m.bitmask &= ^(1 << uint(priority))
 	}
-	return entry.item, true
+	return item, true
 }
 
 func (m *MultiLevelQueue[T]) PopAnyIf(maxPriority int, predicate func(T) bool, keyExtractor func(T) uint64) (T, bool) {
@@ -276,19 +331,21 @@ func (m *MultiLevelQueue[T]) PopAnyIf(maxPriority int, predicate func(T) bool, k
 		}
 
 		q := &m.queues[priority]
-		for elem := q.items.Front(); elem != nil; elem = elem.Next() {
-			entry := elem.Value.(queueEntry[T])
-			if predicate != nil && !predicate(entry.item) {
+		for node := q.head; node != nil; node = node.next {
+			if predicate != nil && !predicate(node.item) {
 				continue
 			}
 
-			q.items.Remove(elem)
-			delete(m.census, entry.key)
+			item := node.item
+			key := node.key
+			q.remove(node)
+			delete(m.census, key)
+			m.releaseNodeLocked(node)
 			m.fastSize.Add(-1)
-			if q.items.Len() == 0 {
+			if q.len == 0 {
 				m.bitmask &= ^(1 << uint(priority))
 			}
-			return entry.item, true
+			return item, true
 		}
 
 		tempMask &= ^(1 << uint(priority))

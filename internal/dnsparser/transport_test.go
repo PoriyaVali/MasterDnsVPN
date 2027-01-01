@@ -527,3 +527,71 @@ func TestBuildTXTQuestionPacketUsesDistinctRequestIDs(t *testing.T) {
 		t.Fatalf("expected distinct request ids, got identical id %d", firstID)
 	}
 }
+
+func TestBuildTunnelTXTQuestionPacketPreparedIntoZeroesStaleBytes(t *testing.T) {
+	normalized, qname, err := PrepareTunnelDomainQname("v.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := []byte(stringsOf('c', 120))
+
+	dirty := make([]byte, 512)
+	for i := range dirty {
+		dirty[i] = 0xFF
+	}
+	want, err := BuildTunnelTXTQuestionPacketPrepared(normalized, qname, encoded, Enums.DNS_RECORD_TYPE_TXT, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := BuildTunnelTXTQuestionPacketPreparedInto(dirty[:0], normalized, qname, encoded, Enums.DNS_RECORD_TYPE_TXT, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(want[2:], got[2:]) {
+		t.Fatal("BuildTunnelTXTQuestionPacketPreparedInto leaked stale bytes")
+	}
+	if cap(got) != cap(dirty) {
+		t.Fatal("BuildTunnelTXTQuestionPacketPreparedInto did not reuse dst")
+	}
+
+	// Empty frame path with dirty buffer.
+	for i := range dirty {
+		dirty[i] = 0xFF
+	}
+	wantEmpty, err := BuildTunnelTXTQuestionPacketPrepared(normalized, qname, nil, Enums.DNS_RECORD_TYPE_TXT, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotEmpty, err := BuildTunnelTXTQuestionPacketPreparedInto(dirty[:0], normalized, qname, nil, Enums.DNS_RECORD_TYPE_TXT, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(wantEmpty[2:], gotEmpty[2:]) {
+		t.Fatal("empty BuildTunnelTXTQuestionPacketPreparedInto leaked stale bytes")
+	}
+}
+
+func BenchmarkBuildTunnelTXTQuestion(b *testing.B) {
+	normalized, qname, _ := PrepareTunnelDomainQname("v.example.com")
+	encoded := []byte(stringsOf('b', 130))
+	b.Run("alloc", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := BuildTunnelTXTQuestionPacketPrepared(normalized, qname, encoded, Enums.DNS_RECORD_TYPE_TXT, 4096); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("into", func(b *testing.B) {
+		buf := make([]byte, 0, 512)
+		b.ReportAllocs()
+		for b.Loop() {
+			var err error
+			buf, err = BuildTunnelTXTQuestionPacketPreparedInto(buf[:0], normalized, qname, encoded, Enums.DNS_RECORD_TYPE_TXT, 4096)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+

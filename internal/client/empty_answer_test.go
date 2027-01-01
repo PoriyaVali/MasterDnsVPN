@@ -104,7 +104,7 @@ func TestEmptyAnswerIsOneFailure(t *testing.T) {
 
 	dnsID := binary.BigEndian.Uint16(response[:2])
 	c.balancer.pendingStoreForTest(balancerResolverSampleKey{
-		resolverAddr: addr.String(),
+		resolverAddr: queryResolverEndpoint(addr),
 		dnsID:        dnsID,
 	}, balancerResolverSample{
 		serverKey: "a",

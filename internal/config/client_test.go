@@ -828,3 +828,66 @@ INTERACTIVE_STATS_ENABLED = true
 		t.Fatalf("unexpected RuntimeStatsIntervalSeconds: got=%v want=45.0", cfg.RuntimeStatsIntervalSeconds)
 	}
 }
+
+func TestClientConfigWave4DefaultsAndAutoPull(t *testing.T) {
+	if got := DefaultClientConfig().MaxDownloadMTU; got != 1150 {
+		t.Fatalf("DefaultClientConfig().MaxDownloadMTU = %d, want 1150", got)
+	}
+
+	dir := t.TempDir()
+	resolversPath := filepath.Join(dir, "client_resolvers.txt")
+	if err := os.WriteFile(resolversPath, []byte("1.1.1.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	autoPath := filepath.Join(dir, "auto.toml")
+	if err := os.WriteFile(autoPath, []byte(`
+PROTOCOL_TYPE = "SOCKS5"
+DOMAINS = ["example.com"]
+DATA_ENCRYPTION_METHOD = 1
+ENCRYPTION_KEY = "test-secret"
+RX_TX_WORKERS = 16
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	autoCfg, err := LoadClientConfig(autoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !autoCfg.AutoPullPipelineDepth() {
+		t.Fatal("expected AutoPullPipelineDepth() == true when PullPipelineDepth == 0")
+	}
+	if autoCfg.PullPipelineDepth != 64 {
+		t.Fatalf("auto PullPipelineDepth = %d, want 64", autoCfg.PullPipelineDepth)
+	}
+	if autoCfg.MaxDownloadMTU != 1150 {
+		t.Fatalf("auto MaxDownloadMTU = %d, want 1150", autoCfg.MaxDownloadMTU)
+	}
+
+	explicitPath := filepath.Join(dir, "explicit.toml")
+	if err := os.WriteFile(explicitPath, []byte(`
+PROTOCOL_TYPE = "SOCKS5"
+DOMAINS = ["example.com"]
+DATA_ENCRYPTION_METHOD = 1
+ENCRYPTION_KEY = "test-secret"
+RX_TX_WORKERS = 16
+PULL_PIPELINE_DEPTH = 48
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	explicitCfg, err := LoadClientConfig(explicitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitCfg.AutoPullPipelineDepth() {
+		t.Fatal("expected AutoPullPipelineDepth() == false when explicitly set")
+	}
+	if explicitCfg.PullPipelineDepth != 48 {
+		t.Fatalf("explicit PullPipelineDepth = %d, want 48", explicitCfg.PullPipelineDepth)
+	}
+
+	autoCfg.DisableAutoPullPipelineDepth()
+	if autoCfg.AutoPullPipelineDepth() {
+		t.Fatal("DisableAutoPullPipelineDepth did not clear auto flag")
+	}
+}

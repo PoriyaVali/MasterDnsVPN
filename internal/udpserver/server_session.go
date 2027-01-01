@@ -27,9 +27,11 @@ func (s *Server) validatePostSessionPacket(questionPacket []byte, requestName st
 	now := time.Now()
 	validation := s.sessions.ValidateAndTouchAuth(vpnPacket.SessionID, vpnPacket.SessionCookie, sealed, now)
 	if validation.Valid {
+		view := validation.Active
 		return postSessionValidation{
-			record: validation.Active,
-			ok:     true,
+			record:    &view,
+			rawRecord: validation.Record,
+			ok:        true,
 		}
 	}
 
@@ -178,15 +180,26 @@ func (s *Server) buildSessionBusyResponse(questionPacket []byte, requestName str
 }
 
 func (s *Server) buildSessionVPNResponse(responseBuf, questionPacket []byte, requestName string, record *sessionRuntimeView, packet VpnProto.Packet) []byte {
+	return s.buildSessionVPNResponseWithScratch(nil, responseBuf, questionPacket, requestName, false, record, packet)
+}
+
+func (s *Server) buildSessionVPNResponseWithScratch(ws *workerScratch, responseBuf, questionPacket []byte, requestName string, useQuestionPtr bool, record *sessionRuntimeView, packet VpnProto.Packet) []byte {
 	if record == nil {
 		return nil
 	}
 	packet.SessionID = record.ID
 	packet.SessionCookie = record.Cookie
 	if record.v2 {
-		return buildSealedResponse(responseBuf, questionPacket, requestName, record.keys, packet, record.ResponseBase64)
+		compact := record.PeerCaps&VpnProto.SessionCapCompactV2 != 0 && VpnProto.CanEncodeCompact(packet.PacketType)
+		return buildSealedResponseWithScratch(ws, responseBuf, questionPacket, requestName, useQuestionPtr, record.keys, packet, record.ResponseBase64, compact)
 	}
-	response, err := DnsParser.BuildVPNResponsePacket(questionPacket, requestName, packet, record.ResponseBase64)
+	var response []byte
+	var err error
+	if useQuestionPtr {
+		response, err = DnsParser.BuildVPNResponsePacketQ0Into(responseBuf, questionPacket, packet, record.ResponseBase64)
+	} else {
+		response, err = DnsParser.BuildVPNResponsePacket(questionPacket, requestName, packet, record.ResponseBase64)
+	}
 	if err != nil {
 		return nil
 	}
@@ -199,10 +212,23 @@ func (s *Server) buildSessionVPNResponse(responseBuf, questionPacket []byte, req
 // through the tunnel) is readable on the wire, by the censor or by another
 // subscriber holding the node key.
 func buildSealedResponse(responseBuf, questionPacket []byte, requestName string, keys *sessioncrypto.Keys, packet VpnProto.Packet, base64 bool) []byte {
-	frameBuf, sealBuf := sealScratch.Get().(*[]byte), sealScratch.Get().(*[]byte)
-	defer putSealScratch(frameBuf)
-	defer putSealScratch(sealBuf)
-	raw, err := VpnProto.BuildRawAutoInto(*frameBuf, VpnProto.BuildOptions{
+	return buildSealedResponseWithScratch(nil, responseBuf, questionPacket, requestName, false, keys, packet, base64, false)
+}
+
+func buildSealedResponseWithScratch(ws *workerScratch, responseBuf, questionPacket []byte, requestName string, useQuestionPtr bool, keys *sessioncrypto.Keys, packet VpnProto.Packet, base64 bool, compact bool) []byte {
+	var frameBuf, sealBuf []byte
+	var pooledFrame, pooledSeal *[]byte
+	if ws != nil {
+		frameBuf = ws.frameBuf[:0]
+		sealBuf = ws.sealBuf[:0]
+	} else {
+		pooledFrame, pooledSeal = sealScratch.Get().(*[]byte), sealScratch.Get().(*[]byte)
+		defer putSealScratch(pooledFrame)
+		defer putSealScratch(pooledSeal)
+		frameBuf = *pooledFrame
+		sealBuf = *pooledSeal
+	}
+	opts := VpnProto.BuildOptions{
 		SessionID:       packet.SessionID,
 		PacketType:      packet.PacketType,
 		SessionCookie:   packet.SessionCookie,
@@ -212,17 +238,38 @@ func buildSealedResponse(responseBuf, questionPacket []byte, requestName string,
 		TotalFragments:  packet.TotalFragments,
 		CompressionType: packet.CompressionType,
 		Payload:         packet.Payload,
-	}, compression.DefaultMinSize)
+	}
+	var raw []byte
+	var err error
+	if compact {
+		raw, err = VpnProto.BuildCompactAutoInto(frameBuf, opts, compression.DefaultMinSize, true)
+	} else {
+		raw, err = VpnProto.BuildRawAutoInto(frameBuf, opts, compression.DefaultMinSize)
+	}
 	if err != nil {
 		return nil
 	}
-	*frameBuf = raw[:0]
-	sealed, err := keys.SealDownTo(*sealBuf, raw)
+	sealed, err := keys.SealDownTo(sealBuf, raw)
 	if err != nil {
 		return nil
 	}
-	*sealBuf = sealed[:0]
-	response, err := DnsParser.BuildSealedVPNResponsePacketInto(responseBuf, questionPacket, requestName, sealed, base64)
+	if ws != nil {
+		if cap(raw) <= 64*1024 {
+			ws.frameBuf = raw[:0]
+		}
+		if cap(sealed) <= 64*1024 {
+			ws.sealBuf = sealed[:0]
+		}
+	} else {
+		*pooledFrame = raw[:0]
+		*pooledSeal = sealed[:0]
+	}
+	var response []byte
+	if useQuestionPtr {
+		response, err = DnsParser.BuildSealedVPNResponsePacketQ0Into(responseBuf, questionPacket, sealed, base64)
+	} else {
+		response, err = DnsParser.BuildSealedVPNResponsePacketInto(responseBuf, questionPacket, requestName, sealed, base64)
+	}
 	if err != nil {
 		return nil
 	}
@@ -310,6 +357,7 @@ func (s *Server) cleanupClosedSession(sessionID uint8, record *sessionRecord) {
 	s.clearDeferredPacketsForSession(sessionID)
 	s.removeSOCKS5SynFragmentsForSession(sessionID)
 	if record != nil {
+		record.cancelHeldLongPoll()
 		record.closeAllStreams("session closed cleanup")
 	}
 	s.cleanupDeferredSessionState(sessionID)
@@ -355,23 +403,29 @@ func (s *Server) finalizeStreamArtifacts(sessionID uint8, streamID uint16) {
 }
 
 func (s *Server) serveQueuedOrPong(responseBuf, questionPacket []byte, requestName string, record *sessionRuntimeView, now time.Time) []byte {
+	return s.serveQueuedOrPongWithScratch(nil, responseBuf, questionPacket, requestName, false, nil, record, now)
+}
+
+func (s *Server) serveQueuedOrPongWithScratch(ws *workerScratch, responseBuf, questionPacket []byte, requestName string, useQuestionPtr bool, rawRecord *sessionRecord, record *sessionRuntimeView, now time.Time) []byte {
 	if record == nil {
 		return nil
 	}
 
-	sessionID := record.ID
+	if rawRecord == nil {
+		rawRecord, _ = s.sessions.Get(record.ID)
+	}
 
-	if pkt, ok := s.dequeueSessionResponse(sessionID, now); ok {
-		return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, *pkt)
+	if pkt, ok := s.dequeueSessionResponseRecord(ws, rawRecord, now); ok {
+		return s.buildSessionVPNResponseWithScratch(ws, responseBuf, questionPacket, requestName, useQuestionPtr, record, pkt)
 	}
 
 	if record.v2 {
 		// The existing V2 AEAD nonce and full tag protect this empty PONG.
 		// Its legacy seven-byte body is ignored by clients.
-		return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, VpnProto.Packet{PacketType: Enums.PACKET_PONG})
+		return s.buildSessionVPNResponseWithScratch(ws, responseBuf, questionPacket, requestName, useQuestionPtr, record, VpnProto.Packet{PacketType: Enums.PACKET_PONG})
 	}
 	payload := s.nextPongPayload()
-	return s.buildSessionVPNResponse(responseBuf, questionPacket, requestName, record, VpnProto.Packet{
+	return s.buildSessionVPNResponseWithScratch(ws, responseBuf, questionPacket, requestName, useQuestionPtr, record, VpnProto.Packet{
 		PacketType: Enums.PACKET_PONG,
 		Payload:    payload[:],
 	})
@@ -381,6 +435,17 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 	record, ok := s.sessions.Get(sessionID)
 	if !ok {
 		return nil, false
+	}
+	pkt, ok := s.dequeueSessionResponseRecord(nil, record, now)
+	if !ok {
+		return nil, false
+	}
+	return &pkt, true
+}
+
+func (s *Server) dequeueSessionResponseRecord(ws *workerScratch, record *sessionRecord, now time.Time) (VpnProto.Packet, bool) {
+	if s == nil || record == nil {
+		return VpnProto.Packet{}, false
 	}
 
 	record.mu.Lock()
@@ -400,7 +465,7 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 	}
 
 	if totalCandidates == 0 {
-		return nil, false
+		return VpnProto.Packet{}, false
 	}
 
 	startIdx := 0
@@ -425,6 +490,7 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 		}
 	}
 
+	var orphanItem serverStreamTXPacket
 	for i := 0; i < totalCandidates; i++ {
 		idx := (startIdx + i) % totalCandidates
 		id, stream := candidateAt(idx)
@@ -436,13 +502,14 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 		if id == -1 {
 			p, _, popOk := record.OrphanQueue.Pop()
 			if popOk {
-				item = &serverStreamTXPacket{
+				orphanItem = serverStreamTXPacket{
 					PacketType:     p.PacketType,
 					SequenceNum:    p.SequenceNum,
 					FragmentID:     p.FragmentID,
 					TotalFragments: p.TotalFragments,
 					Payload:        p.Payload,
 				}
+				item = &orphanItem
 				selectedStreamID = p.StreamID
 				ok = true
 			}
@@ -473,9 +540,19 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 			record.mu.Lock()
 			record.RRStreamID = id + 1
 			if VpnProto.IsPackableControlPacket(item.PacketType, len(item.Payload)) && record.MaxPackedBlocks > 1 {
-				pkt := s.packControlBlocks(record, item, id, selectedStreamID)
-				s.cachePackedControlBlockDuplicate(record, pkt)
+				pkt := s.packControlBlocks(ws, record, item, id, selectedStreamID)
+				if pkt.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS {
+					s.cachePackedControlBlockDuplicate(record, pkt)
+					record.mu.Unlock()
+					return pkt, true
+				}
+				// Single control packet (not multi-block packed): fall through so bundling can combine it with data/SACK.
 				record.mu.Unlock()
+				if record.hasPeerCap(VpnProto.SessionCapBundling) {
+					if bundled, didBundle := s.tryBundleServerFrames(ws, record, pkt, id, readyIDs, readyStreams, hasOrphan); didBundle {
+						return bundled, true
+					}
+				}
 				return pkt, true
 			}
 			record.mu.Unlock()
@@ -483,11 +560,218 @@ func (s *Server) dequeueSessionResponse(sessionID uint8, now time.Time) (*VpnPro
 			if id != -1 {
 				putTXPacketToPool(item)
 			}
-			return &pkt, true
+			if record.hasPeerCap(VpnProto.SessionCapBundling) {
+				if bundled, didBundle := s.tryBundleServerFrames(ws, record, pkt, id, readyIDs, readyStreams, hasOrphan); didBundle {
+					return bundled, true
+				}
+			}
+			return pkt, true
 		}
 	}
 
-	return nil, false
+	return VpnProto.Packet{}, false
+}
+
+func (s *Server) tryBundleServerFrames(
+	ws *workerScratch,
+	record *sessionRecord,
+	first VpnProto.Packet,
+	initialID int32,
+	readyIDs []int32,
+	readyStreams []*Stream_server,
+	hasOrphan bool,
+) (VpnProto.Packet, bool) {
+	if !VpnProto.CanEncodeCompact(first.PacketType) || first.PacketType == Enums.PACKET_BUNDLED_FRAMES || first.PacketType == Enums.PACKET_PING {
+		return first, false
+	}
+	maxBundlePayload := record.DownloadMTUBytes - VpnProto.HeaderRawSize(Enums.PACKET_BUNDLED_FRAMES)
+	if record.v2 && record.hasPeerCap(VpnProto.SessionCapCompactV2) {
+		maxBundlePayload = record.DownloadMTUBytes - (1 + 1 + 1) // 0x00 marker + type + comp byte max
+	}
+	firstOpts := VpnProto.BuildOptions{
+		PacketType:      first.PacketType,
+		StreamID:        first.StreamID,
+		SequenceNum:     first.SequenceNum,
+		FragmentID:      first.FragmentID,
+		TotalFragments:  first.TotalFragments,
+		CompressionType: compression.TypeOff,
+		Payload:         first.Payload,
+	}
+	firstSize := VpnProto.BundledSubFrameSize(firstOpts) + 2
+	if maxBundlePayload <= 0 || firstSize+8 > maxBundlePayload {
+		return first, false
+	}
+
+	var buf []byte
+	initBundle := func() bool {
+		if buf != nil {
+			return true
+		}
+		var dst []byte
+		if ws != nil {
+			dst = ws.bundleBuf[:0]
+		} else {
+			dst = make([]byte, 0, maxBundlePayload)
+		}
+		nextBuf, appErr := VpnProto.AppendBundledSubFrame(dst, firstOpts)
+		if appErr != nil {
+			return false
+		}
+		buf = nextBuf
+		return true
+	}
+	count := 1
+	const maxBundleCount = 16
+
+	appendFromStream := func(id int32, stream *Stream_server) {
+		if stream == nil || stream.TXQueue == nil || count >= maxBundleCount {
+			return
+		}
+		for count < maxBundleCount {
+			if stream.FastTXQueueSize() == 0 {
+				return
+			}
+			if stream.ARQ != nil && stream.ARQ.IsClosed() {
+				stream.ClearTXQueue()
+				record.deactivateStream(uint16(id))
+				return
+			}
+			pType, pLen, fragID, totalFrags, _, ok := stream.PeekNextTXPacket()
+			if !ok || !VpnProto.CanEncodeCompact(pType) || pType == Enums.PACKET_BUNDLED_FRAMES || pType == Enums.PACKET_PING {
+				return
+			}
+			estSize := VpnProto.BundledSubFrameSize(VpnProto.BuildOptions{
+				PacketType:      pType,
+				FragmentID:      fragID,
+				TotalFragments:  totalFrags,
+				CompressionType: compression.TypeOff,
+			}) + pLen + 2
+			curLen := firstSize
+			if buf != nil {
+				curLen = len(buf)
+			}
+			if curLen+estSize > maxBundlePayload {
+				return
+			}
+			popped, _, popOK := stream.PopNextTXPacket()
+			if !popOK || popped == nil {
+				return
+			}
+			stream.NoteTXPacketDequeued(popped)
+			if (popped.PacketType == Enums.PACKET_STREAM_DATA || popped.PacketType == Enums.PACKET_STREAM_RESEND) &&
+				stream.ARQ != nil && !stream.ARQ.HasPendingSequence(popped.SequenceNum) {
+				putTXPacketToPool(popped)
+				continue
+			}
+			opts := VpnProto.BuildOptions{
+				PacketType:      popped.PacketType,
+				StreamID:        uint16(id),
+				SequenceNum:     popped.SequenceNum,
+				FragmentID:      popped.FragmentID,
+				TotalFragments:  popped.TotalFragments,
+				CompressionType: compression.TypeOff,
+				Payload:         popped.Payload,
+			}
+			if curLen+VpnProto.BundledSubFrameSize(opts)+2 > maxBundlePayload {
+				// Requeue wouldn't preserve FIFO cleanly; bail only if a concurrent replace grew it.
+				stream.PushTXPacket(Enums.DefaultPacketPriority(popped.PacketType), popped.PacketType, popped.SequenceNum, popped.FragmentID, popped.TotalFragments, popped.CompressionType, popped.TTL, popped.Payload)
+				putTXPacketToPool(popped)
+				return
+			}
+			if !initBundle() {
+				stream.PushTXPacket(Enums.DefaultPacketPriority(popped.PacketType), popped.PacketType, popped.SequenceNum, popped.FragmentID, popped.TotalFragments, popped.CompressionType, popped.TTL, popped.Payload)
+				putTXPacketToPool(popped)
+				return
+			}
+			nextBuf, appErr := VpnProto.AppendBundledSubFrame(buf, opts)
+			putTXPacketToPool(popped)
+			if appErr != nil {
+				return
+			}
+			buf = nextBuf
+			count++
+		}
+	}
+
+	if initialID >= 0 {
+		for i, id := range readyIDs {
+			if id == initialID {
+				appendFromStream(id, readyStreams[i])
+				break
+			}
+		}
+	}
+	if hasOrphan && record.OrphanQueue != nil && count < maxBundleCount {
+		for count < maxBundleCount && record.OrphanQueue.FastSize() > 0 {
+			p, _, ok := record.OrphanQueue.Peek()
+			if !ok || !VpnProto.CanEncodeCompact(p.PacketType) || p.PacketType == Enums.PACKET_BUNDLED_FRAMES || p.PacketType == Enums.PACKET_PING {
+				break
+			}
+			opts := VpnProto.BuildOptions{
+				PacketType:     p.PacketType,
+				StreamID:       p.StreamID,
+				SequenceNum:    p.SequenceNum,
+				FragmentID:     p.FragmentID,
+				TotalFragments: p.TotalFragments,
+				Payload:        p.Payload,
+			}
+			curLen := firstSize
+			if buf != nil {
+				curLen = len(buf)
+			}
+			if curLen+VpnProto.BundledSubFrameSize(opts)+2 > maxBundlePayload {
+				break
+			}
+			popped, _, popOK := record.OrphanQueue.Pop()
+			if !popOK {
+				break
+			}
+			opts.PacketType = popped.PacketType
+			opts.StreamID = popped.StreamID
+			opts.SequenceNum = popped.SequenceNum
+			opts.FragmentID = popped.FragmentID
+			opts.TotalFragments = popped.TotalFragments
+			opts.Payload = popped.Payload
+			if curLen+VpnProto.BundledSubFrameSize(opts)+2 > maxBundlePayload {
+				record.OrphanQueue.Push(0, orphanResetKey(popped.PacketType, popped.StreamID), popped)
+				break
+			}
+			if !initBundle() {
+				record.OrphanQueue.Push(0, orphanResetKey(popped.PacketType, popped.StreamID), popped)
+				break
+			}
+			nextBuf, appErr := VpnProto.AppendBundledSubFrame(buf, opts)
+			if appErr != nil {
+				break
+			}
+			buf = nextBuf
+			count++
+		}
+	}
+	for i, id := range readyIDs {
+		if count >= maxBundleCount {
+			break
+		}
+		if id == initialID {
+			continue
+		}
+		appendFromStream(id, readyStreams[i])
+	}
+
+	if buf == nil {
+		return first, false
+	}
+	if ws != nil && cap(buf) <= 64*1024 {
+		ws.bundleBuf = buf[:0]
+	}
+	if count <= 1 {
+		return first, false
+	}
+	return VpnProto.Packet{
+		PacketType:      Enums.PACKET_BUNDLED_FRAMES,
+		CompressionType: record.DownloadCompression,
+		Payload:         buf,
+	}, true
 }
 
 func cloneVPNPacket(packet *VpnProto.Packet) *VpnProto.Packet {
@@ -501,9 +785,9 @@ func cloneVPNPacket(packet *VpnProto.Packet) *VpnProto.Packet {
 	return &cloned
 }
 
-func (s *Server) dequeueDuplicatedPackedControlBlock(record *sessionRecord) (*VpnProto.Packet, bool) {
+func (s *Server) dequeueDuplicatedPackedControlBlock(record *sessionRecord) (VpnProto.Packet, bool) {
 	if s == nil || record == nil || record.LastPackedControlBlock == nil || record.LastPackedControlBlockRemaining <= 0 {
-		return nil, false
+		return VpnProto.Packet{}, false
 	}
 	packet := cloneVPNPacket(record.LastPackedControlBlock)
 	record.LastPackedControlBlockRemaining--
@@ -511,31 +795,46 @@ func (s *Server) dequeueDuplicatedPackedControlBlock(record *sessionRecord) (*Vp
 		record.LastPackedControlBlock = nil
 		record.LastPackedControlBlockRemaining = 0
 	}
-	return packet, packet != nil
+	if packet == nil {
+		return VpnProto.Packet{}, false
+	}
+	return *packet, true
 }
 
-func (s *Server) cachePackedControlBlockDuplicate(record *sessionRecord, packet *VpnProto.Packet) {
+func (s *Server) cachePackedControlBlockDuplicate(record *sessionRecord, packet VpnProto.Packet) {
 	if s == nil || record == nil {
 		return
 	}
 	duplication := s.cfg.PacketBlockControlDuplication
-	if duplication <= 1 || packet == nil || packet.PacketType != Enums.PACKET_PACKED_CONTROL_BLOCKS {
+	if duplication <= 1 || packet.PacketType != Enums.PACKET_PACKED_CONTROL_BLOCKS {
 		record.LastPackedControlBlock = nil
 		record.LastPackedControlBlockRemaining = 0
 		return
 	}
-	record.LastPackedControlBlock = cloneVPNPacket(packet)
+	cloned := packet
+	if len(packet.Payload) > 0 {
+		cloned.Payload = append([]byte(nil), packet.Payload...)
+	}
+	record.LastPackedControlBlock = &cloned
 	record.LastPackedControlBlockRemaining = duplication - 1
 }
 
-func (s *Server) packControlBlocks(record *sessionRecord, first *serverStreamTXPacket, initialID int32, initialStreamID uint16) *VpnProto.Packet {
+func (s *Server) packControlBlocks(ws *workerScratch, record *sessionRecord, first *serverStreamTXPacket, initialID int32, initialStreamID uint16) VpnProto.Packet {
 	limit := record.MaxPackedBlocks
 	if limit <= 1 {
 		pkt := vpnPacketFromTX(first, initialStreamID)
-		return &pkt
+		if initialID != -1 {
+			putTXPacketToPool(first)
+		}
+		return pkt
 	}
 
-	payload := make([]byte, 0, limit*VpnProto.PackedControlBlockSize)
+	var payload []byte
+	if ws != nil {
+		payload = ws.packedBuf[:0]
+	} else {
+		payload = make([]byte, 0, limit*VpnProto.PackedControlBlockSize)
+	}
 	payload = VpnProto.AppendPackedControlBlock(payload, first.PacketType, initialStreamID, first.SequenceNum, first.FragmentID, first.TotalFragments)
 	blocks := 1
 
@@ -637,20 +936,23 @@ func (s *Server) packControlBlocks(record *sessionRecord, first *serverStreamTXP
 	}
 
 buildResult:
+	if ws != nil && cap(payload) <= 64*1024 {
+		ws.packedBuf = payload[:0]
+	}
 	if blocks <= 1 {
 		pkt := vpnPacketFromTX(first, initialStreamID)
 
 		if initialID != -1 {
 			putTXPacketToPool(first)
 		}
-		return &pkt
+		return pkt
 	}
 
 	if initialID != -1 {
 		putTXPacketToPool(first)
 	}
 
-	return &VpnProto.Packet{
+	return VpnProto.Packet{
 		PacketType:  Enums.PACKET_PACKED_CONTROL_BLOCKS,
 		Payload:     payload,
 		StreamID:    0,
@@ -926,7 +1228,7 @@ func (s *Server) handleSessionInitRequest(questionPacket []byte, decision domain
 			MinARQInitialRTOSeconds:   s.cfg.ClientMinARQInitialRTOSeconds,
 		},
 		HasClientPolicySync: true,
-		Caps:                s.sessionCaps(),
+		Caps:                s.sessionCapsFor(record.v2),
 	})
 
 	acceptPacket := VpnProto.Packet{

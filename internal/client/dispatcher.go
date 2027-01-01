@@ -13,9 +13,28 @@ import (
 	"time"
 
 	"masterdnsvpn-go/internal/arq"
+	"masterdnsvpn-go/internal/compression"
 	Enums "masterdnsvpn-go/internal/enums"
 	VpnProto "masterdnsvpn-go/internal/vpnproto"
 )
+
+func canBundleClientPacket(packetType uint8) bool {
+	if !VpnProto.CanEncodeCompact(packetType) {
+		return false
+	}
+	switch packetType {
+	case Enums.PACKET_PING,
+		Enums.PACKET_SESSION_CAPS,
+		Enums.PACKET_BUNDLED_FRAMES,
+		Enums.PACKET_STREAM_SYN,
+		Enums.PACKET_SOCKS5_SYN,
+		Enums.PACKET_STREAM_CLOSE_READ,
+		Enums.PACKET_STREAM_CLOSE_WRITE:
+		return false
+	default:
+		return true
+	}
+}
 
 // asyncStreamDispatcher cycles through all active streams using a fair
 // round-robin algorithm and hands prepared tasks to the encode queue.
@@ -117,7 +136,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 		}
 
 		var selected *Stream_client
-		var peekedItem *clientStreamTXPacket
+		var peekedType uint8
 		var peekedOK bool
 		var selectedStreamID uint16
 		var selectedID int32 = -2
@@ -148,36 +167,32 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 					continue
 				}
 
-				peekedItem = &clientStreamTXPacket{
-					PacketType:     p.PacketType,
-					SequenceNum:    p.SequenceNum,
-					FragmentID:     p.FragmentID,
-					TotalFragments: p.TotalFragments,
-					Payload:        nil,
-				}
+				peekedType = p.PacketType
 				selectedStreamID = p.StreamID
 				selectedID = -1
 				peekedOK = true
 			} else {
 				s := streams[uint16(id)]
-				if s == nil || s.txQueue == nil {
+				if s == nil || s.txQueue == nil || s.txQueue.FastSize() == 0 {
 					continue
 				}
-				peekedItem, _, peekedOK = s.txQueue.Peek()
-				if peekedOK {
+				peekType, _, _, _, ok := s.PeekTXMetadata()
+				if ok {
+					peekedType = peekType
+					peekedOK = true
 					selectedStreamID = uint16(id)
 					selectedID = int32(id)
 					selected = s
 				}
 			}
 
-			if peekedOK && peekedItem != nil {
+			if peekedOK {
 				if !rrApplied {
 					rrCursor = id + 1
 					rrApplied = true
 				}
 
-				if id == 0 && peekedItem.PacketType == Enums.PACKET_PING {
+				if id == 0 && peekedType == Enums.PACKET_PING {
 					hasOtherWork := false
 					for _, otherID := range ids {
 						if otherID == 0 {
@@ -197,7 +212,6 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 						}
 					}
 					if hasOtherWork {
-						peekedItem = nil
 						peekedOK = false
 						continue
 					}
@@ -207,7 +221,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 			}
 		}
 
-		if selectedID == -2 || peekedItem == nil {
+		if selectedID == -2 || !peekedOK {
 			if !waitForWork() {
 				return
 			}
@@ -255,20 +269,26 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 		var finalPayload []byte
 		wasPacked := false
 		// Whether all this packet carries is data ACKs (see PingManager.noteSent).
-		ackOnly := item.PacketType == Enums.PACKET_STREAM_DATA_ACK
+		ackOnly := item.PacketType == Enums.PACKET_STREAM_DATA_ACK || item.PacketType == Enums.PACKET_STREAM_SACK
 		maxBlocks := c.maxPackedBlocks
 		if maxBlocks < 1 {
 			maxBlocks = 1
 		}
 
 		if VpnProto.IsPackableControlPacket(item.PacketType, len(item.Payload)) && maxBlocks > 1 {
-			payload := make([]byte, 0, maxBlocks*VpnProto.PackedControlBlockSize)
-			payload = VpnProto.AppendPackedControlBlock(payload, item.PacketType, selectedStreamID, item.SequenceNum, item.FragmentID, item.TotalFragments)
+			var payload []byte
+			appendBlock := func(packetType uint8, streamID uint16, seq uint16, fragID uint8, totalFrags uint8) {
+				if payload == nil {
+					payload = make([]byte, 0, maxBlocks*VpnProto.PackedControlBlockSize)
+					payload = VpnProto.AppendPackedControlBlock(payload, item.PacketType, selectedStreamID, item.SequenceNum, item.FragmentID, item.TotalFragments)
+				}
+				payload = VpnProto.AppendPackedControlBlock(payload, packetType, streamID, seq, fragID, totalFrags)
+			}
 			blocks := 1
 
 			if selected != nil && selected.controlCount.Load() > 0 {
 				for blocks < maxBlocks {
-					popped, poppedOK := selected.txQueue.PopAnyIf(2, func(p *clientStreamTXPacket) bool {
+					popped, poppedOK := selected.PopAnyTXPacket(2, func(p *clientStreamTXPacket) bool {
 						return VpnProto.IsPackableControlPacket(p.PacketType, len(p.Payload))
 					}, func(p *clientStreamTXPacket) uint64 {
 						return Enums.PacketIdentityKey(selected.StreamID, p.PacketType, p.SequenceNum, p.FragmentID)
@@ -276,9 +296,8 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 					if !poppedOK {
 						break
 					}
-					selected.NoteTXPacketDequeued(popped)
 					ackOnly = ackOnly && popped.PacketType == Enums.PACKET_STREAM_DATA_ACK
-					payload = VpnProto.AppendPackedControlBlock(payload, popped.PacketType, selected.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
+					appendBlock(popped.PacketType, selected.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
 					blocks++
 					selected.ReleaseTXPacket(popped)
 				}
@@ -293,7 +312,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 						break
 					}
 					ackOnly = ackOnly && popped.PacketType == Enums.PACKET_STREAM_DATA_ACK
-					payload = VpnProto.AppendPackedControlBlock(payload, popped.PacketType, popped.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
+					appendBlock(popped.PacketType, popped.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
 					blocks++
 				}
 			}
@@ -318,7 +337,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 								break
 							}
 							ackOnly = ackOnly && popped.PacketType == Enums.PACKET_STREAM_DATA_ACK
-							payload = VpnProto.AppendPackedControlBlock(payload, popped.PacketType, popped.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
+							appendBlock(popped.PacketType, popped.StreamID, popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
 							blocks++
 						}
 						continue
@@ -329,7 +348,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 						continue
 					}
 					for blocks < maxBlocks {
-						popped, poppedOK := otherStream.txQueue.PopAnyIf(2, func(p *clientStreamTXPacket) bool {
+						popped, poppedOK := otherStream.PopAnyTXPacket(2, func(p *clientStreamTXPacket) bool {
 							return VpnProto.IsPackableControlPacket(p.PacketType, len(p.Payload))
 						}, func(p *clientStreamTXPacket) uint64 {
 							return Enums.PacketIdentityKey(uint16(otherID), p.PacketType, p.SequenceNum, p.FragmentID)
@@ -337,9 +356,8 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 						if !poppedOK {
 							break
 						}
-						otherStream.NoteTXPacketDequeued(popped)
 						ackOnly = ackOnly && popped.PacketType == Enums.PACKET_STREAM_DATA_ACK
-						payload = VpnProto.AppendPackedControlBlock(payload, popped.PacketType, uint16(otherID), popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
+						appendBlock(popped.PacketType, uint16(otherID), popped.SequenceNum, popped.FragmentID, popped.TotalFragments)
 						blocks++
 						otherStream.ReleaseTXPacket(popped)
 					}
@@ -361,6 +379,126 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 		} else {
 			finalPacketType = item.PacketType
 			finalPayload = item.Payload
+		}
+
+		if !wasPacked && c.hasServerCap(VpnProto.SessionCapBundling) && canBundleClientPacket(item.PacketType) {
+			maxBundlePayload := c.uploadPayloadMTU()
+			firstOpts := VpnProto.BuildOptions{
+				PacketType:      item.PacketType,
+				StreamID:        selectedStreamID,
+				SequenceNum:     item.SequenceNum,
+				FragmentID:      item.FragmentID,
+				TotalFragments:  item.TotalFragments,
+				CompressionType: compression.TypeOff,
+				Payload:         item.Payload,
+			}
+			firstSize := VpnProto.BundledSubFrameSize(firstOpts) + 2
+			if maxBundlePayload > 0 && firstSize+8 <= maxBundlePayload {
+				const maxBundleCount = 16
+				var bundleBuf []byte
+				count := 1
+				initBundle := func() bool {
+					if bundleBuf != nil {
+						return true
+					}
+					buf := make([]byte, 0, maxBundlePayload)
+					nextBuf, appErr := VpnProto.AppendBundledSubFrame(buf, firstOpts)
+					if appErr != nil {
+						return false
+					}
+					bundleBuf = nextBuf
+					return true
+				}
+				appendFromStream := func(streamID uint16, stream *Stream_client) {
+					if stream == nil || stream.txQueue == nil || count >= maxBundleCount {
+						return
+					}
+					for count < maxBundleCount {
+						if stream.txQueue.FastSize() == 0 {
+							return
+						}
+						pType, pLen, fragID, totalFrags, metaOK := stream.PeekTXMetadata()
+						if !metaOK || !canBundleClientPacket(pType) {
+							return
+						}
+						estSize := VpnProto.BundledSubFrameSize(VpnProto.BuildOptions{
+							PacketType:      pType,
+							FragmentID:      fragID,
+							TotalFragments:  totalFrags,
+							CompressionType: compression.TypeOff,
+						}) + pLen + 2
+						curLen := firstSize
+						if bundleBuf != nil {
+							curLen = len(bundleBuf)
+						}
+						if curLen+estSize > maxBundlePayload {
+							return
+						}
+						popped, _, popOK := stream.PopNextTXPacket()
+						if !popOK || popped == nil {
+							return
+						}
+						if (popped.PacketType == Enums.PACKET_STREAM_DATA || popped.PacketType == Enums.PACKET_STREAM_RESEND) &&
+							!c.shouldTransmitQueuedStreamPacket(stream, popped) {
+							stream.ReleaseTXPacket(popped)
+							continue
+						}
+						opts := VpnProto.BuildOptions{
+							PacketType:      popped.PacketType,
+							StreamID:        streamID,
+							SequenceNum:     popped.SequenceNum,
+							FragmentID:      popped.FragmentID,
+							TotalFragments:  popped.TotalFragments,
+							CompressionType: compression.TypeOff,
+							Payload:         popped.Payload,
+						}
+						if curLen+VpnProto.BundledSubFrameSize(opts)+2 > maxBundlePayload {
+							stream.PushTXPacket(Enums.DefaultPacketPriority(popped.PacketType), popped.PacketType, popped.SequenceNum, popped.FragmentID, popped.TotalFragments, popped.CompressionType, popped.TTL, popped.Payload)
+							stream.ReleaseTXPacket(popped)
+							return
+						}
+						if !initBundle() {
+							stream.PushTXPacket(Enums.DefaultPacketPriority(popped.PacketType), popped.PacketType, popped.SequenceNum, popped.FragmentID, popped.TotalFragments, popped.CompressionType, popped.TTL, popped.Payload)
+							stream.ReleaseTXPacket(popped)
+							return
+						}
+						nextBuf, appErr := VpnProto.AppendBundledSubFrame(bundleBuf, opts)
+						if appErr != nil {
+							stream.PushTXPacket(Enums.DefaultPacketPriority(popped.PacketType), popped.PacketType, popped.SequenceNum, popped.FragmentID, popped.TotalFragments, popped.CompressionType, popped.TTL, popped.Payload)
+							stream.ReleaseTXPacket(popped)
+							return
+						}
+						ackOnly = ackOnly && (popped.PacketType == Enums.PACKET_STREAM_DATA_ACK || popped.PacketType == Enums.PACKET_STREAM_SACK)
+						stream.ReleaseTXPacket(popped)
+						bundleBuf = nextBuf
+						count++
+					}
+				}
+
+				if selected != nil {
+					appendFromStream(selectedStreamID, selected)
+				}
+				if count < maxBundleCount {
+					for _, otherID := range ids {
+						if count >= maxBundleCount {
+							break
+						}
+						if otherID < 0 || otherID == selectedID {
+							continue
+						}
+						appendFromStream(uint16(otherID), streams[uint16(otherID)])
+					}
+				}
+				if count > 1 && bundleBuf != nil {
+					finalPacketType = Enums.PACKET_BUNDLED_FRAMES
+					finalPayload = bundleBuf
+					wasPacked = true
+					if selected != nil {
+						selected.ReleaseTXPacket(item)
+					}
+					item = nil
+				}
+			}
 		}
 
 		c.notifySent(finalPacketType, ackOnly)
@@ -387,12 +525,14 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 			opts.TotalFragments = item.TotalFragments
 		}
 
+		isLongPoll := !wasPacked && finalPacketType == Enums.PACKET_PING && len(finalPayload) == 2 && finalPayload[0] == 'L'
 		task := plannerTask{
 			opts:      opts,
-			dupCount:  c.runtimePacketDuplicationCount(finalPacketType),
+			dupCount:  c.runtimePacketDuplicationCountForTask(finalPacketType, ackOnly, selected, opts.SequenceNum),
 			wasPacked: wasPacked,
 			item:      item,
 			selected:  selected,
+			longPoll:  isLongPoll,
 		}
 
 		select {

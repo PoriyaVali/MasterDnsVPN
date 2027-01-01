@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"masterdnsvpn-go/internal/arq"
@@ -29,28 +30,62 @@ const clientRXDropLogInterval = 2 * time.Second
 type asyncReadPacket struct {
 	data      []byte
 	buf       *[]byte // pooled buffer data is read into; nil if not pooled
-	addr      *net.UDPAddr
+	addr      netip.AddrPort
 	localAddr string
 }
 
+const minAdaptiveLossSamples = 20
+
+func (c *Client) effectiveRecentLoss() (float64, uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	var bLoss, qLoss float64
+	var bSamples, qSamples uint64
+	if c.balancer != nil {
+		bLoss, bSamples = c.balancer.RecentActiveLossRatio()
+	}
+	if c.queries != nil {
+		qLoss, qSamples = c.queries.recentLossRatio()
+	}
+	bOK := bSamples >= minAdaptiveLossSamples
+	qOK := qSamples >= minAdaptiveLossSamples
+	if bOK && qOK {
+		loss := bLoss
+		if qLoss > loss {
+			loss = qLoss
+		}
+		samples := bSamples
+		if qSamples > samples {
+			samples = qSamples
+		}
+		return loss, samples
+	}
+	if qOK {
+		return qLoss, qSamples
+	}
+	if bOK {
+		return bLoss, bSamples
+	}
+	samples := bSamples
+	if qSamples > samples {
+		samples = qSamples
+	}
+	return 0, samples
+}
+
 func (c *Client) runtimePacketDuplicationCount(packetType uint8) int {
+	return c.runtimePacketDuplicationCountForTask(packetType, false, nil, 0)
+}
+
+func (c *Client) runtimePacketDuplicationCountForTask(packetType uint8, ackOnly bool, selected *Stream_client, seq uint16) int {
 	if c == nil {
 		return 1
 	}
 
-	count := c.cfg.PacketDuplicationCount
-	if count < 1 {
-		count = 1
-	}
-
-	if packetType == Enums.PACKET_STREAM_SYN ||
-		packetType == Enums.PACKET_PACKED_CONTROL_BLOCKS ||
-		packetType == Enums.PACKET_SOCKS5_SYN ||
-		packetType == Enums.PACKET_STREAM_CLOSE_READ ||
-		packetType == Enums.PACKET_STREAM_CLOSE_WRITE {
-		if c.cfg.SetupPacketDuplicationCount > count {
-			count = c.cfg.SetupPacketDuplicationCount
-		}
+	baseCount := c.cfg.PacketDuplicationCount
+	if baseCount < 1 {
+		baseCount = 1
 	}
 
 	if packetType == Enums.PACKET_PING {
@@ -58,10 +93,79 @@ func (c *Client) runtimePacketDuplicationCount(packetType uint8) int {
 			// A quiet tunnel's keepalive: one lost costs one interval.
 			return 1
 		}
-		return min(count, 2)
+		return min(baseCount, 2)
 	}
 
-	return count
+	isSetupControl := packetType == Enums.PACKET_STREAM_SYN ||
+		packetType == Enums.PACKET_SOCKS5_SYN ||
+		packetType == Enums.PACKET_STREAM_CLOSE_READ ||
+		packetType == Enums.PACKET_STREAM_CLOSE_WRITE ||
+		packetType == Enums.PACKET_SESSION_CAPS ||
+		(packetType == Enums.PACKET_PACKED_CONTROL_BLOCKS && !ackOnly)
+	if isSetupControl {
+		count := baseCount
+		if c.cfg.SetupPacketDuplicationCount > count {
+			count = c.cfg.SetupPacketDuplicationCount
+		}
+		return count
+	}
+
+	if baseCount == 1 {
+		return 1
+	}
+
+	lossRatio, samples := c.effectiveRecentLoss()
+
+	if packetType == Enums.PACKET_STREAM_SACK ||
+		(packetType == Enums.PACKET_BUNDLED_FRAMES && ackOnly) {
+		if samples >= minAdaptiveLossSamples && lossRatio < 0.05 {
+			if c.queries != nil && c.queries.inFlightFast() > 2 {
+				return 1
+			}
+			return min(baseCount, 2)
+		}
+		return baseCount
+	}
+
+	if packetType == Enums.PACKET_STREAM_DATA_ACK ||
+		(packetType == Enums.PACKET_PACKED_CONTROL_BLOCKS && ackOnly) {
+		if samples >= minAdaptiveLossSamples && lossRatio < 0.05 {
+			return min(baseCount, 2)
+		}
+		return baseCount
+	}
+
+	if packetType == Enums.PACKET_BUNDLED_FRAMES {
+		if samples >= minAdaptiveLossSamples && lossRatio < 0.05 {
+			return min(baseCount, 2)
+		}
+		return baseCount
+	}
+
+	if packetType == Enums.PACKET_STREAM_RESEND {
+		if samples >= minAdaptiveLossSamples && lossRatio < 0.03 {
+			return min(baseCount, 2)
+		}
+		return baseCount
+	}
+
+	if packetType == Enums.PACKET_STREAM_DATA {
+		if samples < minAdaptiveLossSamples || lossRatio >= 0.05 {
+			return baseCount
+		}
+		isBulk := false
+		if selected != nil && seq >= 2 {
+			if arqObj, ok := selected.Stream.(*arq.ARQ); ok && arqObj != nil && arqObj.PendingSendCount() > 2 {
+				isBulk = true
+			}
+		}
+		if isBulk && lossRatio < 0.002 && c.queries != nil && c.queries.isCleanLink(time.Now().UnixNano()) {
+			return 1
+		}
+		return min(baseCount, 2)
+	}
+
+	return baseCount
 }
 
 // StopAsyncRuntime stops all running workers (Readers, Writers, Processors).
@@ -125,7 +229,6 @@ func (c *Client) resetRuntimeBindings(resetSession bool) {
 	c.closeResolverConnPools()
 	c.clearDispatchSignal()
 	c.clearPlannerQueueSpaceSignal()
-	c.clearWriterQueueSpaceSignal()
 	c.clearSessionResetPending()
 	if resetSession {
 		c.resetSessionState(true)
@@ -158,35 +261,12 @@ func (c *Client) clearPlannerQueueSpaceSignal() {
 	}
 }
 
-func (c *Client) clearWriterQueueSpaceSignal() {
-	if c == nil || c.writerQueueSpaceSignal == nil {
-		return
-	}
-	for {
-		select {
-		case <-c.writerQueueSpaceSignal:
-		default:
-			return
-		}
-	}
-}
-
 func (c *Client) signalPlannerQueueSpace() {
 	if c == nil || c.plannerQueueSpaceSignal == nil {
 		return
 	}
 	select {
 	case c.plannerQueueSpaceSignal <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) signalWriterQueueSpace() {
-	if c == nil || c.writerQueueSpaceSignal == nil {
-		return
-	}
-	select {
-	case c.writerQueueSpaceSignal <- struct{}{}:
 	default:
 	}
 }
@@ -203,17 +283,7 @@ func (c *Client) plannerQueueHasCapacity(needed int) bool {
 	return cap(c.plannerQueue)-len(c.plannerQueue) >= needed
 }
 
-func (c *Client) encodedTXChannelHasCapacity(needed int) bool {
-	if c == nil || c.encodedTXChannel == nil {
-		return false
-	}
-	if needed <= 0 {
-		needed = 1
-	}
-	return cap(c.encodedTXChannel)-len(c.encodedTXChannel) >= needed
-}
-
-func (c *Client) onRXDrop(addr *net.UDPAddr) {
+func (c *Client) onRXDrop(addr netip.AddrPort) {
 	if c == nil {
 		return
 	}
@@ -373,16 +443,10 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 		go c.asyncProcessorWorker(runtimeCtx, i)
 	}
 
-	// 6. Spawn Planner/Encoder Workers (routing + packet build stage)
+	// 6. Spawn merged TX Workers (routing + encoding + UDP send stage)
 	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
 		c.asyncWG.Add(1)
-		go c.asyncPlanEncodeWorker(runtimeCtx, i)
-	}
-
-	// 7. Spawn Writer Workers (UDP send stage)
-	for i := 0; i < c.tunnelRX_TX_Workers; i++ {
-		c.asyncWG.Add(1)
-		go c.asyncWriterWorker(runtimeCtx, i, conns[i])
+		go c.asyncTXWorker(runtimeCtx, i, conns[i])
 	}
 
 	// 8. Spawn Dispatcher (Fair Queuing & Packing)
@@ -492,17 +556,6 @@ func (c *Client) drainQueues() {
 				task.selected.ReleaseTXPacket(task.item)
 			}
 		default:
-			goto drainEncoded
-		}
-	}
-drainEncoded:
-	for {
-		select {
-		case task := <-c.encodedTXChannel:
-			if !task.wasPacked && task.selected != nil && task.item != nil {
-				task.selected.ReleaseTXPacket(task.item)
-			}
-		default:
 			goto drainRX
 		}
 	}
@@ -530,19 +583,109 @@ func (c *Client) closeTunnelSockets() {
 	c.tunnelConns = nil
 }
 
-// asyncPlanEncodeWorker chooses runtime targets, applies fan-out policy, encodes
-// the tunnel payload, and emits writer-ready DNS datagrams.
-func (c *Client) asyncPlanEncodeWorker(ctx context.Context, id int) {
+// asyncTXWorker chooses runtime targets, applies fan-out policy, encodes the
+// tunnel payload using worker-local scratch buffers, and sends DNS datagrams
+// directly on its assigned socket.
+func (c *Client) asyncTXWorker(ctx context.Context, id int, conn *net.UDPConn) {
 	defer c.asyncWG.Done()
-	c.log.Debugf("\U0001F9E9 <green>Planner/Encoder Worker <cyan>#%d</cyan> started</green>", id)
+	c.log.Debugf("\U0001F680 <green>TX Worker <cyan>#%d</cyan> started</green>", id)
 	defaultDomain := ""
 	if len(c.cfg.Domains) > 0 {
 		defaultDomain = c.cfg.Domains[0]
 	}
 
-	var packetByDomain map[string][]byte
-	var preparedDomainByName map[string]preparedTunnelDomain
-	var frames []encodedOutboundDatagram
+	localAddr := ""
+	if conn != nil && conn.LocalAddr() != nil {
+		localAddr = conn.LocalAddr().String()
+	}
+	var lastDeadline time.Time
+	refreshWindow := c.tunnelPacketTimeout / 2
+	if refreshWindow < 250*time.Millisecond {
+		refreshWindow = 250 * time.Millisecond
+	}
+
+	preparedDomainByName := make(map[string]preparedTunnelDomain, max(1, len(c.cfg.Domains)))
+	packetByDomain := make(map[string][]byte)
+	var connsBuf [8]Connection
+	var framesBuf [8]encodedOutboundDatagram
+	var batchWriter udpBatchWriter
+	type txBatchMeta struct {
+		serverKey string
+		longPoll  bool
+	}
+	var txItems [clientUDPWriteBatchSize]udpBatchItem
+	var txMeta [clientUDPWriteBatchSize]txBatchMeta
+	var txTasks [4]plannerTask
+	var txCopyBufs [clientUDPWriteBatchSize][2048]byte
+	scratch := txEncodeScratch{
+		rawBuf:     make([]byte, 0, 512),
+		sealedBuf:  make([]byte, 0, 512),
+		encodedBuf: make([]byte, 0, 512),
+		dnsBuf:     make([]byte, 0, 512),
+	}
+
+	flushBatch := func(n int, now time.Time) {
+		if n == 0 {
+			return
+		}
+		if c.tunnelPacketTimeout > 0 {
+			if lastDeadline.IsZero() || now.Add(refreshWindow).After(lastDeadline) {
+				lastDeadline = now.Add(c.tunnelPacketTimeout)
+				_ = conn.SetWriteDeadline(lastDeadline)
+			}
+		}
+		if n == 1 {
+			item := txItems[0]
+			meta := txMeta[0]
+			if _, err := conn.WriteToUDPAddrPort(item.packet, item.addr); err == nil {
+				c.queries.sentAddrPortWithOptions(item.packet, item.addr, localAddr, now, meta.longPoll)
+				c.balancer.TrackResolverSendAddrPortWithOptions(
+					item.packet,
+					item.addr,
+					localAddr,
+					meta.serverKey,
+					now,
+					c.tunnelPacketTimeout,
+					meta.longPoll,
+				)
+			}
+			return
+		}
+		sent, err := batchWriter.writeBatch(conn, txItems[:n])
+		for i := range sent {
+			item := txItems[i]
+			meta := txMeta[i]
+			c.queries.sentAddrPortWithOptions(item.packet, item.addr, localAddr, now, meta.longPoll)
+			c.balancer.TrackResolverSendAddrPortWithOptions(
+				item.packet,
+				item.addr,
+				localAddr,
+				meta.serverKey,
+				now,
+				c.tunnelPacketTimeout,
+				meta.longPoll,
+			)
+		}
+		if err != nil {
+			for i := sent; i < n; i++ {
+				item := txItems[i]
+				meta := txMeta[i]
+				if _, writeErr := conn.WriteToUDPAddrPort(item.packet, item.addr); writeErr == nil {
+					c.queries.sentAddrPortWithOptions(item.packet, item.addr, localAddr, now, meta.longPoll)
+					c.balancer.TrackResolverSendAddrPortWithOptions(
+						item.packet,
+						item.addr,
+						localAddr,
+						meta.serverKey,
+						now,
+						c.tunnelPacketTimeout,
+						meta.longPoll,
+					)
+				}
+			}
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -553,50 +696,148 @@ func (c *Client) asyncPlanEncodeWorker(ctx context.Context, id int) {
 				return
 			}
 
-			targetCount := task.dupCount
-			if targetCount < 1 {
-				targetCount = 1
-			}
-
-			var (
-				conns []Connection
-				err   error
-			)
-
-			conns, err = c.balancer.SelectTargets(task.opts.PacketType, task.opts.StreamID, targetCount)
-			if err != nil {
-				conns = nil
-			}
-
-			if len(conns) == 0 {
-				c.applyPlannerNoConnectionPolicy(task)
-				continue
-			}
-
-			frames, err = c.buildPlannedOutboundFrames(task, conns, defaultDomain, packetByDomain, preparedDomainByName, frames)
-			if err != nil || len(frames) == 0 {
-				c.releasePlannerTask(task)
-				continue
-			}
-
-			if !c.waitForWriterCapacity(ctx, task, frames) {
-				return
-			}
-
-			encodedTask := writerTask{
-				wasPacked: task.wasPacked,
-				item:      task.item,
-				selected:  task.selected,
-				pull:      task.pull,
-				frames:    append([]encodedOutboundDatagram(nil), frames...),
-			}
-
-			select {
-			case c.encodedTXChannel <- encodedTask:
-			case <-ctx.Done():
-				if !task.wasPacked && task.selected != nil {
-					task.selected.ReleaseTXPacket(task.item)
+			txTasks[0] = task
+			taskCount := 1
+			queueClosed := false
+			for taskCount < len(txTasks) {
+				select {
+				case extra, ok := <-c.plannerQueue:
+					c.signalPlannerQueueSpace()
+					if !ok {
+						queueClosed = true
+						break
+					}
+					txTasks[taskCount] = extra
+					taskCount++
+				default:
+					goto drained
 				}
+				if queueClosed {
+					break
+				}
+			}
+		drained:
+			now := time.Now()
+			if taskCount == 1 {
+				t := txTasks[0]
+				targetCount := t.dupCount
+				if targetCount < 1 {
+					targetCount = 1
+				}
+				minUploadBytes := len(t.opts.Payload)
+				if c.usingCompactV2() && minUploadBytes > 0 {
+					saving := 3
+					if (t.opts.PacketType == Enums.PACKET_STREAM_DATA || t.opts.PacketType == Enums.PACKET_STREAM_RESEND) &&
+						t.opts.FragmentID == 0 && t.opts.TotalFragments == 0 {
+						saving = 5
+					}
+					minUploadBytes -= saving
+					if minUploadBytes < 0 {
+						minUploadBytes = 0
+					}
+				}
+				conns, err := c.balancer.SelectTargetsForPayloadInto(connsBuf[:0], t.opts.PacketType, t.opts.StreamID, targetCount, minUploadBytes)
+				if err != nil {
+					conns = nil
+				}
+				if len(conns) == 0 {
+					c.applyPlannerNoConnectionPolicy(t)
+					if queueClosed {
+						return
+					}
+					continue
+				}
+				if len(preparedDomainByName) >= 64 {
+					clear(preparedDomainByName)
+				}
+				frames, err := c.buildPlannedOutboundFramesInto(t, conns, defaultDomain, packetByDomain, preparedDomainByName, framesBuf[:0], &scratch)
+				if err != nil || len(frames) == 0 {
+					c.releasePlannerTask(t)
+					if queueClosed {
+						return
+					}
+					continue
+				}
+				batchLen := 0
+				for _, frame := range frames {
+					if !frame.addr.IsValid() || len(frame.packet) == 0 {
+						continue
+					}
+					if batchLen == len(txItems) {
+						flushBatch(batchLen, now)
+						batchLen = 0
+					}
+					txItems[batchLen] = udpBatchItem{packet: frame.packet, addr: frame.addr}
+					txMeta[batchLen] = txBatchMeta{serverKey: frame.serverKey, longPoll: t.longPoll}
+					batchLen++
+				}
+				flushBatch(batchLen, now)
+				c.releasePlannerTask(t)
+				if queueClosed {
+					return
+				}
+				continue
+			}
+
+			batchLen := 0
+			for ti := range taskCount {
+				t := txTasks[ti]
+				targetCount := t.dupCount
+				if targetCount < 1 {
+					targetCount = 1
+				}
+				minUploadBytes := len(t.opts.Payload)
+				if c.usingCompactV2() && minUploadBytes > 0 {
+					saving := 3
+					if (t.opts.PacketType == Enums.PACKET_STREAM_DATA || t.opts.PacketType == Enums.PACKET_STREAM_RESEND) &&
+						t.opts.FragmentID == 0 && t.opts.TotalFragments == 0 {
+						saving = 5
+					}
+					minUploadBytes -= saving
+					if minUploadBytes < 0 {
+						minUploadBytes = 0
+					}
+				}
+				conns, err := c.balancer.SelectTargetsForPayloadInto(connsBuf[:0], t.opts.PacketType, t.opts.StreamID, targetCount, minUploadBytes)
+				if err != nil {
+					conns = nil
+				}
+				if len(conns) == 0 {
+					c.applyPlannerNoConnectionPolicy(t)
+					continue
+				}
+				if len(preparedDomainByName) >= 64 {
+					clear(preparedDomainByName)
+				}
+				frames, err := c.buildPlannedOutboundFramesInto(t, conns, defaultDomain, packetByDomain, preparedDomainByName, framesBuf[:0], &scratch)
+				if err != nil || len(frames) == 0 {
+					c.releasePlannerTask(t)
+					continue
+				}
+				for _, frame := range frames {
+					if !frame.addr.IsValid() || len(frame.packet) == 0 {
+						continue
+					}
+					if batchLen == len(txItems) {
+						flushBatch(batchLen, now)
+						batchLen = 0
+					}
+					var pkt []byte
+					if len(frame.packet) <= len(txCopyBufs[batchLen]) {
+						n := copy(txCopyBufs[batchLen][:], frame.packet)
+						pkt = txCopyBufs[batchLen][:n]
+					} else {
+						pkt = make([]byte, len(frame.packet))
+						copy(pkt, frame.packet)
+					}
+					txItems[batchLen] = udpBatchItem{packet: pkt, addr: frame.addr}
+					txMeta[batchLen] = txBatchMeta{serverKey: frame.serverKey, longPoll: t.longPoll}
+					batchLen++
+				}
+				c.releasePlannerTask(t)
+			}
+			flushBatch(batchLen, now)
+			if queueClosed {
 				return
 			}
 		}
@@ -648,44 +889,16 @@ func (c *Client) releasePlannerTask(task plannerTask) {
 	}
 }
 
-func (c *Client) requiredWriterSlotsForFrames(frames []encodedOutboundDatagram) int {
-	if len(frames) == 0 {
-		return 0
-	}
-	// The writer queue is a queue of writerTask batches, not individual datagrams.
-	// A planner task with N duplications/fan-out frames still occupies one writer
-	// queue slot because all frames are flushed together by a single writer worker.
-	return 1
-}
-
-func (c *Client) waitForWriterCapacity(ctx context.Context, task plannerTask, frames []encodedOutboundDatagram) bool {
-	requiredWriterSlots := c.requiredWriterSlotsForFrames(frames)
-	if requiredWriterSlots < 1 {
-		return true
-	}
-
-	for !c.encodedTXChannelHasCapacity(requiredWriterSlots) {
-		select {
-		case <-ctx.Done():
-			if !task.wasPacked && task.selected != nil {
-				task.selected.ReleaseTXPacket(task.item)
-			}
-			return false
-		case <-c.writerQueueSpaceSignal:
-		}
-	}
-	return true
-}
-
-func (c *Client) buildPlannedOutboundFrames(
+func (c *Client) buildPlannedOutboundFramesInto(
 	task plannerTask,
 	conns []Connection,
 	defaultDomain string,
 	packetByDomain map[string][]byte,
 	preparedDomainByName map[string]preparedTunnelDomain,
 	frames []encodedOutboundDatagram,
+	scratch *txEncodeScratch,
 ) ([]encodedOutboundDatagram, error) {
-	encoded, err := c.buildEncodedAutoWithCompressionTrace(task.opts)
+	encoded, err := c.buildEncodedAutoInto(scratch, task.opts)
 	if err != nil {
 		return nil, err
 	}
@@ -695,12 +908,8 @@ func (c *Client) buildPlannedOutboundFrames(
 		firstDNSPacket []byte
 	)
 
-	if packetByDomain != nil {
+	if len(packetByDomain) > 0 {
 		clear(packetByDomain)
-	}
-
-	if preparedDomainByName != nil {
-		clear(preparedDomainByName)
 	}
 
 	frames = frames[:0]
@@ -711,7 +920,7 @@ func (c *Client) buildPlannedOutboundFrames(
 			domain = defaultDomain
 		}
 
-		addr, err := c.getResolverUDPAddr(resolverConn)
+		addr, err := c.getResolverAddrPort(resolverConn)
 		if err != nil {
 			continue
 		}
@@ -731,9 +940,16 @@ func (c *Client) buildPlannedOutboundFrames(
 		var dnsPacket []byte
 		switch {
 		case firstDNSPacket == nil:
-			dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPrepared(prepared.normalized, prepared.qname, encoded, Enums.DNS_RECORD_TYPE_TXT, EDnsSafeUDPSize)
+			var dnsDst []byte
+			if scratch != nil {
+				dnsDst = scratch.dnsBuf[:0]
+			}
+			dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPreparedInto(dnsDst, prepared.normalized, prepared.qname, encoded, Enums.DNS_RECORD_TYPE_TXT, EDnsSafeUDPSize)
 			if err != nil {
 				continue
+			}
+			if scratch != nil {
+				scratch.dnsBuf = dnsPacket
 			}
 			firstDomain = domain
 			firstDNSPacket = dnsPacket
@@ -764,61 +980,6 @@ func (c *Client) buildPlannedOutboundFrames(
 	return frames, nil
 }
 
-// asyncWriterWorker sends already-built DNS packets on the assigned socket.
-func (c *Client) asyncWriterWorker(ctx context.Context, id int, conn *net.UDPConn) {
-	defer c.asyncWG.Done()
-	c.log.Debugf("\U0001F680 <green>Writer Worker <cyan>#%d</cyan> started</green>", id)
-	var lastDeadline time.Time
-	localAddr := ""
-	if conn != nil && conn.LocalAddr() != nil {
-		localAddr = conn.LocalAddr().String()
-	}
-	refreshWindow := c.tunnelPacketTimeout / 2
-	if refreshWindow < 250*time.Millisecond {
-		refreshWindow = 250 * time.Millisecond
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case task, ok := <-c.encodedTXChannel:
-			if !ok {
-				return
-			}
-			c.signalWriterQueueSpace()
-			now := time.Now()
-			if c.tunnelPacketTimeout > 0 {
-				if lastDeadline.IsZero() || now.Add(refreshWindow).After(lastDeadline) {
-					lastDeadline = now.Add(c.tunnelPacketTimeout)
-					_ = conn.SetWriteDeadline(lastDeadline)
-				}
-			}
-			for _, frame := range task.frames {
-				if frame.addr == nil || len(frame.packet) == 0 {
-					continue
-				}
-				if _, err := conn.WriteToUDP(frame.packet, frame.addr); err == nil {
-					c.queries.sent(frame.packet, frame.addr, localAddr, now)
-					c.balancer.TrackResolverSend(
-						frame.packet,
-						frame.addr.String(),
-						localAddr,
-						frame.serverKey,
-						now,
-						c.tunnelPacketTimeout,
-					)
-				}
-			}
-			if task.pull {
-				c.notePullSent()
-			}
-			if !task.wasPacked && task.selected != nil {
-				task.selected.ReleaseTXPacket(task.item)
-			}
-		}
-	}
-}
-
 // asyncReaderWorker reads raw UDP data and pushes to the rxChannel (Internal Queue).
 func (c *Client) asyncReaderWorker(ctx context.Context, id int, conn *net.UDPConn) {
 	defer c.asyncWG.Done()
@@ -828,14 +989,52 @@ func (c *Client) asyncReaderWorker(ctx context.Context, id int, conn *net.UDPCon
 		localAddr = conn.LocalAddr().String()
 	}
 
+	var batchReader udpBatchReader
+	defer batchReader.release(c.putRuntimeUDPBuffer)
+	var readSlots [clientUDPReadBatchSize]udpBatchReadSlot
+	useBatch := true
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
+			if useBatch {
+				n, err := batchReader.readBatch(c.getRuntimeUDPBuffer, c.putRuntimeUDPBuffer, conn, readSlots[:])
+				if err != nil {
+					if errors.Is(err, errBatchUnsupported) {
+						batchReader.release(c.putRuntimeUDPBuffer)
+						useBatch = false
+						continue
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					continue
+				}
+				for i := range n {
+					slot := readSlots[i]
+					readSlots[i] = udpBatchReadSlot{}
+					buf := *slot.buf
+					if slot.n < 12 || (buf[2]&0x80) == 0 {
+						c.putRuntimeUDPBuffer(slot.buf)
+						continue
+					}
+					packetData := buf[:slot.n]
+					normAddr := normalizeAddrPort(slot.addr)
+					select {
+					case c.rxChannel <- asyncReadPacket{data: packetData, buf: slot.buf, addr: normAddr, localAddr: localAddr}:
+					default:
+						c.putRuntimeUDPBuffer(slot.buf)
+						c.onRXDrop(normAddr)
+					}
+				}
+				continue
+			}
+
 			bufRef := c.getRuntimeUDPBuffer()
 			buf := *bufRef
-			n, addr, err := conn.ReadFromUDP(buf)
+			n, addr, err := conn.ReadFromUDPAddrPort(buf)
 			if err != nil {
 				c.putRuntimeUDPBuffer(bufRef)
 				if ctx.Err() != nil {
@@ -858,13 +1057,14 @@ func (c *Client) asyncReaderWorker(ctx context.Context, id int, conn *net.UDPCon
 			}
 
 			packetData := buf[:n]
+			normAddr := normalizeAddrPort(addr)
 
 			select {
-			case c.rxChannel <- asyncReadPacket{data: packetData, buf: bufRef, addr: addr, localAddr: localAddr}:
+			case c.rxChannel <- asyncReadPacket{data: packetData, buf: bufRef, addr: normAddr, localAddr: localAddr}:
 			default:
 				// Queue full! Drop packet and RECYCLE buffer.
 				c.putRuntimeUDPBuffer(bufRef)
-				c.onRXDrop(addr)
+				c.onRXDrop(normAddr)
 			}
 		}
 	}
@@ -874,12 +1074,13 @@ func (c *Client) asyncReaderWorker(ctx context.Context, id int, conn *net.UDPCon
 func (c *Client) asyncProcessorWorker(ctx context.Context, id int) {
 	defer c.asyncWG.Done()
 	c.log.Debugf("\U0001F3D7  <green>Processor Worker <cyan>#%d</cyan> started</green>", id)
+	var scratch DnsParser.ExtractScratch
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case pkt := <-c.rxChannel:
-			c.handleInboundPacket(pkt.data, pkt.addr, pkt.localAddr)
+			c.handleInboundPacketAddrPort(pkt.data, pkt.addr, pkt.localAddr, &scratch)
 
 			// RECYCLE buffer back to the pool.
 			c.putRuntimeUDPBuffer(pkt.buf)
@@ -889,12 +1090,15 @@ func (c *Client) asyncProcessorWorker(ctx context.Context, id int) {
 
 // handleInboundPacket is the central entry point for all received tunnel packets.
 func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr string) {
-	// c.log.Debugf("Inbound packet from %v (%d bytes)", addr, len(data))
+	c.handleInboundPacketAddrPort(data, queryResolverEndpoint(addr), localAddr, nil)
+}
+
+func (c *Client) handleInboundPacketAddrPort(data []byte, addr netip.AddrPort, localAddr string, scratch *DnsParser.ExtractScratch) {
 	now := time.Now()
-	c.queries.answered(data, addr, localAddr, now)
+	c.queries.answeredAddrPort(data, addr, localAddr, now)
 
 	// 1. Extract VPN Packet from DNS Response
-	vpnPacket, trusted, err := c.decodeInbound(data)
+	vpnPacket, trusted, err := c.decodeInboundWithScratch(data, scratch)
 	if err != nil {
 		if errors.Is(err, DnsParser.ErrTXTAnswerMissing) {
 			// 🔴 A failure, whatever the RCODE. In a session the server answers
@@ -906,34 +1110,25 @@ func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr s
 			// every query to it while a working resolver sat idle. As a failure
 			// it loses its rank at once, and auto-disable can take it out until
 			// a recheck finds it carrying the tunnel again.
-			c.balancer.TrackResolverFailure(data, addr, localAddr, time.Now())
+			c.balancer.TrackResolverFailureAddrPort(data, addr, localAddr, now)
 			return
 		}
-		// c.log.Debugf("\U0001F6A8 <red>Failed to parse VPN packet from DNS response: %v from %v</red>", err, addr)
 		return
 	}
 
 	if !trusted {
 		// Parsed, but nothing this session will act on: not credited, for the
 		// same reason as an empty answer - the path delivered nothing.
-		c.balancer.TrackResolverFailure(data, addr, localAddr, time.Now())
+		c.balancer.TrackResolverFailureAddrPort(data, addr, localAddr, now)
 		return
 	}
-	c.balancer.TrackResolverSuccess(
+	c.balancer.TrackResolverSuccessAddrPort(
 		data,
 		addr,
 		localAddr,
-		time.Now(),
+		now,
 		0,
 	)
-	// if c.log != nil && c.log.Enabled(logger.LevelDebug) && vpnPacket.PacketType != Enums.PACKET_PONG {
-	// 	if vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_ACK {
-	// 		c.log.Debugf("Client received ACK | Stream: %d | Seq: %d", vpnPacket.StreamID, vpnPacket.SequenceNum)
-	// 	} else {
-	// 		c.log.Debugf("Client received inbound VPN packet | Packet: %s | Stream: %d | Seq: %d | Payload: %d | Frag: %d/%d",
-	// 			Enums.PacketTypeName(vpnPacket.PacketType), vpnPacket.StreamID, vpnPacket.SequenceNum, len(vpnPacket.Payload), vpnPacket.FragmentID, vpnPacket.TotalFragments)
-	// 	}
-	// }
 
 	// 2. Notify activity monitor (PingManager)
 	c.NotifyPacket(vpnPacket.PacketType, true)
@@ -945,10 +1140,9 @@ func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr s
 	}
 
 	// 4. Dispatch to Packet Handlers via Registry
-	if err := handlers.Dispatch(c, vpnPacket, addr); err != nil {
+	if err := handlers.Dispatch(c, vpnPacket, nil); err != nil {
 		c.log.Debugf("\U0001F6A8 <red>Handler execution failed: %v</red>", err)
 	}
-
 }
 
 // decodeInbound reads a tunnel response. trusted=false means it parsed but
@@ -958,12 +1152,16 @@ func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr s
 // claiming to be session traffic was made by someone without the keys - it is
 // dropped before it can touch a stream.
 func (c *Client) decodeInbound(data []byte) (VpnProto.Packet, bool, error) {
-	var open func([]byte) ([]byte, bool)
+	return c.decodeInboundWithScratch(data, nil)
+}
+
+func (c *Client) decodeInboundWithScratch(data []byte, scratch *DnsParser.ExtractScratch) (VpnProto.Packet, bool, error) {
+	var open func(dst, blob []byte) ([]byte, bool)
 	keys := c.sessionKeys.Load()
 	if keys != nil {
-		open = keys.OpenDown
+		open = keys.OpenDownTo
 	}
-	vpnPacket, sealed, err := DnsParser.ExtractVPNResponseWith(data, c.responseMode == mtuProbeBase64Reply, open)
+	vpnPacket, sealed, err := DnsParser.ExtractVPNResponseWithSessionScratch(data, c.responseMode == mtuProbeBase64Reply, open, c.sessionID, c.sessionCookie, c.usingCompactV2(), scratch)
 	if err != nil {
 		return vpnPacket, false, err
 	}

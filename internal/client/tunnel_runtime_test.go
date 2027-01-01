@@ -178,6 +178,9 @@ func TestProtectPathConcurrentSetAndDial(t *testing.T) {
 }
 
 func TestRuntimeUDPBufferPoolRoundTrip(t *testing.T) {
+	if RuntimeUDPReadBufferSize != EDnsSafeUDPSize {
+		t.Fatalf("RuntimeUDPReadBufferSize = %d, want %d", RuntimeUDPReadBufferSize, EDnsSafeUDPSize)
+	}
 	c := &Client{}
 	c.udpBufferPool.New = func() any {
 		buf := make([]byte, RuntimeUDPReadBufferSize)

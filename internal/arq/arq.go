@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	Enums "masterdnsvpn-go/internal/enums"
+	VpnProto "masterdnsvpn-go/internal/vpnproto"
 )
 
 // StreamState mirrors Python's Stream_State enum
@@ -42,6 +44,10 @@ type PacketEnqueuer interface {
 	PushTXPacket(priority int, packetType uint8, sequenceNum uint16, fragmentID uint8, totalFragments uint8, compressionType uint8, ttl time.Duration, payload []byte) bool
 }
 
+type sackEnqueuer interface {
+	PushOrReplaceSACK(priority int, cumAck uint16, payload []byte) bool
+}
+
 type terminalOwner interface {
 	OnARQClosed(reason string)
 }
@@ -52,6 +58,10 @@ type queuedDataRemover interface {
 
 type queuedDataNackRemover interface {
 	RemoveQueuedDataNack(sequenceNum uint16) bool
+}
+
+type txBacklogChecker interface {
+	HasPendingTX() bool
 }
 
 type Logger interface {
@@ -169,6 +179,11 @@ var setupControlPacketTypes = map[uint8]bool{
 	Enums.PACKET_SOCKS5_SYN: true,
 }
 
+type ackStamp struct {
+	sn   uint16
+	atNs int64
+}
+
 type ARQ struct {
 	mu sync.RWMutex
 
@@ -184,11 +199,14 @@ type ARQ struct {
 	compressionType uint8
 
 	// Sequence and buffers
-	sndNxt        uint16
-	rcvNxt        uint16
-	sndBuf        map[uint16]*arqDataItem
-	rcvBuf        map[uint16][]byte
-	controlSndBuf map[uint32]*arqControlItem // key: ptype << 24 | sn << 8 | fragID
+	sndUna         uint16
+	sndNxt         uint16
+	rcvNxt         uint16
+	sndBuf         map[uint16]*arqDataItem
+	sndBufLen      atomic.Int32
+	rcvBuf         map[uint16][]byte
+	recentDataAcks [64]ackStamp
+	controlSndBuf  map[uint32]*arqControlItem // key: ptype << 24 | sn << 8 | fragID
 
 	// Stream lifecycle and flags
 	state        StreamState
@@ -276,8 +294,9 @@ type ARQ struct {
 	// readers that only ask: the server asks for every packet it routes to a
 	// stream, and the read lock it took waited on every writer of a.mu.
 	// Written with the fields they mirror, under a.mu.
-	closedFlag atomic.Bool
-	resetFlag  atomic.Bool
+	closedFlag  atomic.Bool
+	resetFlag   atomic.Bool
+	sackEnabled atomic.Bool
 
 	// Concurrency
 	ctx            context.Context
@@ -365,6 +384,7 @@ type Config struct {
 	CompressionType             uint8
 	IsClient                    bool
 	InboundQueueSize            int
+	EnableSACK                  bool
 }
 
 type CloseOptions struct {
@@ -378,6 +398,17 @@ type CloseOptions struct {
 
 func (a *ARQ) IsClosed() bool {
 	return a.closedFlag.Load()
+}
+
+func (a *ARQ) SetSACKEnabled(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.sackEnabled.Store(enabled)
+}
+
+func (a *ARQ) SACKEnabled() bool {
+	return a != nil && a.sackEnabled.Load()
 }
 
 func (a *ARQ) State() StreamState {
@@ -462,6 +493,7 @@ func NewARQ(streamID uint16, sessionID uint8, enqueuer PacketEnqueuer, localConn
 	}
 
 	a.streamWorkersStarted = false
+	a.sackEnabled.Store(cfg.EnableSACK)
 
 	// Apply Event unblock state
 	a.signalWindowNotFull()
@@ -733,10 +765,29 @@ func (a *ARQ) isClosed() bool {
 	return a.IsClosed()
 }
 
+// PendingSendCount returns the number of outbound data packets currently awaiting ACK.
+func (a *ARQ) PendingSendCount() int {
+	if a == nil {
+		return 0
+	}
+	return int(a.sndBufLen.Load())
+}
+
+func (a *ARQ) advanceSndUnaLocked() {
+	for a.sndUna != a.sndNxt {
+		if _, exists := a.sndBuf[a.sndUna]; exists {
+			return
+		}
+		a.sndUna++
+	}
+}
+
 // clearAllQueues is used to wipe state instantly (RST / Abort semantics)
 // Caller must hold a.mu.
 func (a *ARQ) clearAllQueues(clearControl bool) {
 	a.sndBuf = make(map[uint16]*arqDataItem)
+	a.sndUna = a.sndNxt
+	a.sndBufLen.Store(0)
 	a.rcvBuf = make(map[uint16][]byte)
 	if clearControl {
 		a.controlSndBuf = make(map[uint32]*arqControlItem)
@@ -767,6 +818,7 @@ func (a *ARQ) clearOutboundStateLocked(clearControl bool) {
 	}
 
 	a.sndBuf = make(map[uint16]*arqDataItem)
+	a.sndBufLen.Store(0)
 	if clearControl {
 		a.controlSndBuf = make(map[uint32]*arqControlItem)
 	}
@@ -948,6 +1000,7 @@ func (a *ARQ) MarkCloseWriteReceived() {
 		}
 	}
 	a.sndBuf = make(map[uint16]*arqDataItem)
+	a.sndBufLen.Store(0)
 	a.signalWindowNotFull()
 	a.mu.Unlock()
 
@@ -1109,6 +1162,12 @@ func (a *ARQ) runFinalAckWatchdog(now time.Time) {
 	}
 
 	ackSN := a.rcvNxt - 1
+	var sackCum uint16
+	var sackBitmap uint64
+	useSACK := a.sackEnabled.Load()
+	if useSACK {
+		sackCum, sackBitmap = a.buildSACKLocked()
+	}
 	lastActivityAgo := now.Sub(a.lastActivity).Round(time.Millisecond)
 	a.lastDuplicateAckAt = now
 	a.mu.Unlock()
@@ -1120,6 +1179,11 @@ func (a *ARQ) runFinalAckWatchdog(now time.Time) {
 		ackSN,
 		lastActivityAgo,
 	)
+
+	if useSACK {
+		a.emitSACK(sackCum, sackBitmap)
+		return
+	}
 
 	a.enqueuer.PushTXPacket(
 		Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
@@ -1311,6 +1375,7 @@ func (a *ARQ) ioLoop() {
 				CompressionType: a.compressionType,
 				TTL:             0,
 			}
+			a.sndBufLen.Store(int32(len(a.sndBuf)))
 			a.mu.Unlock()
 			a.wakeRetransmit()
 
@@ -1669,6 +1734,78 @@ func (a *ARQ) ReceiveDataForReply(sn uint16, data []byte) bool {
 	return a.receiveData(sn, data, true)
 }
 
+const maxDupDataAckCooldown = 80 * time.Millisecond
+const minDupDataAckCooldown = 5 * time.Millisecond
+
+func (a *ARQ) dupAckCooldownLocked() time.Duration {
+	cooldown := maxDupDataAckCooldown
+	if base := a.currentDataBaseRTO(); base > 0 {
+		if half := base / 2; half < cooldown {
+			cooldown = half
+		}
+	}
+	if cooldown < minDupDataAckCooldown {
+		cooldown = minDupDataAckCooldown
+	}
+	return cooldown
+}
+
+func (a *ARQ) recordDataAckLocked(sn uint16, nowNs int64) {
+	a.recentDataAcks[sn&63] = ackStamp{sn: sn, atNs: nowNs}
+}
+
+func (a *ARQ) enqueuerHasPendingTX() bool {
+	checker, ok := a.enqueuer.(txBacklogChecker)
+	return ok && checker.HasPendingTX()
+}
+
+func (a *ARQ) shouldEmitDataAckLocked(sn uint16, nowNs int64, replying bool) bool {
+	slot := &a.recentDataAcks[sn&63]
+	if slot.atNs != 0 && slot.sn == sn && nowNs-slot.atNs < int64(a.dupAckCooldownLocked()) {
+		if replying && !a.enqueuerHasPendingTX() {
+			return true
+		}
+		return false
+	}
+	slot.sn = sn
+	slot.atNs = nowNs
+	return true
+}
+
+// buildSACKLocked computes the cumulative next expected sequence number and
+// 64-bit out-of-order selective ACK bitmap relative to it. Caller holds a.mu.
+func (a *ARQ) buildSACKLocked() (cumAck uint16, bitmap uint64) {
+	contig := a.contiguousReadyLocked()
+	cumAck = a.rcvNxt + uint16(contig)
+	if len(a.rcvBuf) > contig {
+		if len(a.rcvBuf) <= 64 {
+			for sn := range a.rcvBuf {
+				off := uint16(sn - cumAck)
+				if off >= 1 && off <= 64 {
+					bitmap |= uint64(1) << (off - 1)
+				}
+			}
+		} else {
+			for k := uint16(1); k <= 64; k++ {
+				if _, exists := a.rcvBuf[cumAck+k]; exists {
+					bitmap |= uint64(1) << (k - 1)
+				}
+			}
+		}
+	}
+	return cumAck, bitmap
+}
+
+func (a *ARQ) emitSACK(cumAck uint16, bitmap uint64) {
+	payload := VpnProto.EncodeSACKBitmap(bitmap)
+	priority := Enums.DefaultPacketPriority(Enums.PACKET_STREAM_SACK)
+	if se, ok := a.enqueuer.(sackEnqueuer); ok {
+		se.PushOrReplaceSACK(priority, cumAck, payload)
+		return
+	}
+	a.enqueuer.PushTXPacket(priority, Enums.PACKET_STREAM_SACK, cumAck, 0, 0, 0, 0, payload)
+}
+
 func (a *ARQ) receiveData(sn uint16, data []byte, replying bool) bool {
 	a.mu.Lock()
 	if a.closed || a.rstReceived || a.rstSent {
@@ -1690,6 +1827,44 @@ func (a *ARQ) receiveData(sn uint16, data []byte, replying bool) bool {
 		return false
 	}
 
+	diff := sn - a.rcvNxt
+	alreadyDelivered := diff >= 32768
+	_, alreadyBuffered := a.rcvBuf[sn]
+	if alreadyDelivered || alreadyBuffered {
+		now := time.Now()
+		a.lastActivity = now
+		emitAck := a.shouldEmitDataAckLocked(sn, now.UnixNano(), replying)
+		useSACK := emitAck && a.sackEnabled.Load()
+		var sackCum uint16
+		var sackBitmap uint64
+		if useSACK {
+			sackCum, sackBitmap = a.buildSACKLocked()
+		}
+		a.mu.Unlock()
+		if emitAck {
+			if useSACK {
+				a.emitSACK(sackCum, sackBitmap)
+				if off := uint16(sn - sackCum); off > 64 && off < 32768 {
+					a.enqueuer.PushTXPacket(
+						Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+						Enums.PACKET_STREAM_DATA_ACK,
+						sn, 0, 0, 0, 0, nil,
+					)
+				}
+			} else {
+				a.enqueuer.PushTXPacket(
+					Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+					Enums.PACKET_STREAM_DATA_ACK,
+					sn, 0, 0, 0, 0, nil,
+				)
+			}
+			if alreadyBuffered {
+				a.maybeSendDataNacks(sn)
+			}
+		}
+		return true
+	}
+
 	// Only bypass the queue for the next expected sequence on an
 	// empty receiver. Backlogs and gaps keep their usual ordering.
 	inline := replying && sn == a.rcvNxt && a.pendingInbound == 0 && len(a.rcvBuf) == 0
@@ -1698,7 +1873,7 @@ func (a *ARQ) receiveData(sn uint16, data []byte, replying bool) bool {
 
 	safeData := append([]byte(nil), data...)
 	if inline {
-		a.processReceivedData(sn, safeData)
+		a.processReceivedData(sn, safeData, true)
 		return true
 	}
 
@@ -1732,7 +1907,7 @@ func (a *ARQ) rxLoop() {
 		case <-a.rxQueue.notify:
 			batch = a.rxQueue.take(batch)
 			for i := range batch {
-				a.processReceivedData(batch[i].sn, batch[i].data)
+				a.processReceivedData(batch[i].sn, batch[i].data, false)
 				batch[i] = rxPayload{}
 			}
 			if cap(batch) > 64 {
@@ -1744,8 +1919,9 @@ func (a *ARQ) rxLoop() {
 
 // processReceivedData handles inbound data on the original per-packet path so
 // ACK/NACK/flush timing stays conservative under heavy loss and reordering.
-func (a *ARQ) processReceivedData(sn uint16, data []byte) {
+func (a *ARQ) processReceivedData(sn uint16, data []byte, replying bool) {
 	now := time.Now()
+	nowNs := now.UnixNano()
 
 	a.mu.Lock()
 	if a.pendingInbound > 0 {
@@ -1770,12 +1946,25 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 	diff := sn - a.rcvNxt
 
 	if diff >= 32768 {
+		emitAck := a.shouldEmitDataAckLocked(sn, nowNs, replying)
+		useSACK := emitAck && a.sackEnabled.Load()
+		var sackCum uint16
+		var sackBitmap uint64
+		if useSACK {
+			sackCum, sackBitmap = a.buildSACKLocked()
+		}
 		a.mu.Unlock()
-		a.enqueuer.PushTXPacket(
-			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
-			Enums.PACKET_STREAM_DATA_ACK,
-			sn, 0, 0, 0, 0, nil,
-		)
+		if emitAck {
+			if useSACK {
+				a.emitSACK(sackCum, sackBitmap)
+			} else {
+				a.enqueuer.PushTXPacket(
+					Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+					Enums.PACKET_STREAM_DATA_ACK,
+					sn, 0, 0, 0, 0, nil,
+				)
+			}
+		}
 		return
 	}
 
@@ -1790,28 +1979,56 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 		return
 	}
 
+	emitAck := false
 	if !exists {
 		a.rcvBuf[sn] = data
+		a.recordDataAckLocked(sn, nowNs)
+		emitAck = true
+	} else {
+		emitAck = a.shouldEmitDataAckLocked(sn, nowNs, replying)
+	}
+	useSACK := emitAck && a.sackEnabled.Load()
+	var sackCum uint16
+	var sackBitmap uint64
+	if useSACK {
+		sackCum, sackBitmap = a.buildSACKLocked()
 	}
 	a.mu.Unlock()
-	a.wakeRetransmit()
+	if !exists {
+		a.wakeRetransmit()
+	}
 
-	a.enqueuer.PushTXPacket(
-		Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
-		Enums.PACKET_STREAM_DATA_ACK,
-		sn, 0, 0, 0, 0, nil,
-	)
+	if emitAck {
+		if useSACK {
+			a.emitSACK(sackCum, sackBitmap)
+			if off := uint16(sn - sackCum); off > 64 && off < 32768 {
+				a.enqueuer.PushTXPacket(
+					Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+					Enums.PACKET_STREAM_DATA_ACK,
+					sn, 0, 0, 0, 0, nil,
+				)
+			}
+		} else {
+			a.enqueuer.PushTXPacket(
+				Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+				Enums.PACKET_STREAM_DATA_ACK,
+				sn, 0, 0, 0, 0, nil,
+			)
+		}
+	}
 
 	if !exists {
 		a.clearSentDataNack(sn)
+		a.maybeSendDataNacks(sn)
+		a.signalFlushReady()
+	} else if emitAck {
+		a.maybeSendDataNacks(sn)
 	}
-	a.maybeSendDataNacks(sn)
-	a.signalFlushReady()
 }
 
 func (a *ARQ) processReceivedDataBatch(batch []rxPayload) {
 	for _, payload := range batch {
-		a.processReceivedData(payload.sn, payload.data)
+		a.processReceivedData(payload.sn, payload.data, false)
 	}
 }
 
@@ -1822,6 +2039,8 @@ func (a *ARQ) writeLoop() {
 
 	var mergeBuf []byte              // reusable merge buffer across iterations
 	toWrite := make([][]byte, 0, 16) // reusable slice for contiguous chunks
+	var lastWriteDeadline time.Time
+	var lastWriteConn io.ReadWriteCloser
 
 	for {
 		// Check rcvBuf before blocking — signals may have been coalesced
@@ -1834,6 +2053,7 @@ func (a *ARQ) writeLoop() {
 		a.mu.RUnlock()
 
 		if !hasReady {
+			lastWriteDeadline = time.Time{}
 			select {
 			case <-a.ctx.Done():
 				return
@@ -1925,12 +2145,22 @@ func (a *ARQ) writeLoop() {
 					}
 				}()
 
+				if conn != lastWriteConn {
+					lastWriteConn = conn
+					lastWriteDeadline = time.Time{}
+				}
+
 				for _, chunk := range toWrite {
 					remaining := chunk
 					transientRetries := 0
 					for len(remaining) > 0 {
 						if wd, ok := conn.(writeDeadlineSetter); ok {
-							_ = wd.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+							now := time.Now()
+							if lastWriteDeadline.IsZero() || now.After(lastWriteDeadline.Add(-250*time.Millisecond)) {
+								deadline := now.Add(500 * time.Millisecond)
+								_ = wd.SetWriteDeadline(deadline)
+								lastWriteDeadline = deadline
+							}
 						}
 						a.writeLock.Lock()
 						n, err := conn.Write(remaining)
@@ -1941,6 +2171,7 @@ func (a *ARQ) writeLoop() {
 						if err == nil {
 							continue
 						}
+						lastWriteDeadline = time.Time{}
 
 						class := classifyIOError(err)
 						if class == ioErrorTimeout || class == ioErrorTransient {
@@ -2028,21 +2259,29 @@ func (a *ARQ) ReceiveAck(packetType uint8, sn uint16) bool {
 	a.lastActivity = now
 	handled := false
 	shouldSignalWindow := false
-	var sample time.Duration
-	sampleEligible := false
+	needRemoveQueued := false
+	closeReadReceived := false
+	needSettleDrain := false
 
 	if info, exists := a.sndBuf[sn]; exists {
 		if info.SampleEligible && info.Dispatched && !info.LastSentAt.IsZero() {
-			sample = now.Sub(info.LastSentAt)
-			sampleEligible = true
+			sample := now.Sub(info.LastSentAt)
+			a.dataAdaptiveRTO = updateAdaptiveRTO(a.dataAdaptiveRTO, sample, adaptiveFloor(a.rto), a.maxRTO)
 		}
+		needRemoveQueued = !info.Dispatched || info.Retries > 0 || !info.LastNackSentAt.IsZero()
 		delete(a.sndBuf, sn)
+		if sn == a.sndUna {
+			a.advanceSndUnaLocked()
+		}
+		a.sndBufLen.Store(int32(len(a.sndBuf)))
 		if a.deferredClose || a.state == StateDraining {
 			a.noteDrainProgressLocked(now)
+			needSettleDrain = true
 		}
 		if len(a.sndBuf) < a.limit {
 			shouldSignalWindow = true
 		}
+		closeReadReceived = a.closeReadReceived
 		handled = true
 	}
 	a.mu.Unlock()
@@ -2052,17 +2291,199 @@ func (a *ARQ) ReceiveAck(packetType uint8, sn uint16) bool {
 	}
 
 	if handled {
-		if sampleEligible {
-			a.noteSuccessfulDataSample(sample)
+		if needRemoveQueued {
+			if remover, ok := a.enqueuer.(queuedDataRemover); ok {
+				remover.RemoveQueuedData(sn)
+			}
 		}
-		if remover, ok := a.enqueuer.(queuedDataRemover); ok {
-			remover.RemoveQueuedData(sn)
-		}
-
-		if a.closeReadReceivedLocked() {
+		if closeReadReceived {
 			a.tryFinalizeRemoteEOF()
 		}
-		a.settleTerminalDrain()
+		if needSettleDrain {
+			a.settleTerminalDrain()
+		}
+	}
+	return handled
+}
+
+// ReceiveSack processes a cumulative next-expected sequence number and 64-bit
+// selective ACK bitmap in O(delta) without scanning sndBuf. It retires all
+// acknowledged packets, samples one RTT update from the newest newly-acked
+// eligible packet, and triggers jitter-resistant fast retransmit (up to 4
+// packets) using adaptive RTT-based delays.
+func (a *ARQ) ReceiveSack(cumAck uint16, bitmap uint64) bool {
+	a.mu.Lock()
+	now := time.Now()
+	a.lastActivity = now
+
+	// Reject bogus future cumAck ahead of sndNxt.
+	if cumAck != a.sndNxt && uint16(a.sndNxt-cumAck) >= 32768 {
+		a.mu.Unlock()
+		return false
+	}
+
+	var removeStack [32]uint16
+	toRemove := removeStack[:0]
+	handled := false
+
+	var bestSample time.Duration
+	var bestDist uint16
+	hasSample := false
+
+	retireLocked := func(sn uint16) {
+		info, exists := a.sndBuf[sn]
+		if !exists {
+			return
+		}
+		handled = true
+		if info.SampleEligible && info.Dispatched && !info.LastSentAt.IsZero() {
+			dist := uint16(a.sndNxt - sn)
+			if !hasSample || dist < bestDist {
+				hasSample = true
+				bestDist = dist
+				bestSample = now.Sub(info.LastSentAt)
+			}
+		}
+		if !info.Dispatched || info.Retries > 0 || !info.LastNackSentAt.IsZero() {
+			toRemove = append(toRemove, sn)
+		}
+		delete(a.sndBuf, sn)
+	}
+
+	if seqBehind(cumAck, a.sndUna) {
+		for sn := a.sndUna; sn != cumAck; sn++ {
+			retireLocked(sn)
+		}
+		a.sndUna = cumAck
+	}
+	for rem := bitmap; rem != 0; rem &= rem - 1 {
+		bit := uint16(bits.TrailingZeros64(rem))
+		retireLocked(cumAck + 1 + bit)
+	}
+	if handled {
+		a.advanceSndUnaLocked()
+	}
+
+	if hasSample {
+		a.dataAdaptiveRTO = updateAdaptiveRTO(a.dataAdaptiveRTO, bestSample, adaptiveFloor(a.rto), a.maxRTO)
+	}
+
+	var fastRtx [4]struct {
+		sn              uint16
+		data            []byte
+		compressionType uint8
+		ttl             time.Duration
+		prevNackSentAt  time.Time
+		prevEligible    bool
+	}
+	fastCount := 0
+	if bitmap != 0 && len(a.sndBuf) > 0 {
+		minDelay := 50 * time.Millisecond
+		if a.dataAdaptiveRTO.initialized && a.dataAdaptiveRTO.srtt > 0 {
+			jitter := a.dataAdaptiveRTO.srtt / 4
+			if j2 := 2 * a.dataAdaptiveRTO.rttvar; j2 > jitter {
+				jitter = j2
+			}
+			minDelay = a.dataAdaptiveRTO.srtt + jitter
+			if minDelay < 45*time.Millisecond {
+				minDelay = 45 * time.Millisecond
+			}
+			if minDelay > 400*time.Millisecond {
+				minDelay = 400 * time.Millisecond
+			}
+		}
+		repeatInterval := a.dataNackRepeatInterval
+		if a.dataAdaptiveRTO.initialized && a.dataAdaptiveRTO.srtt > 0 {
+			r := 2 * a.dataAdaptiveRTO.srtt
+			if r < 120*time.Millisecond {
+				r = 120 * time.Millisecond
+			}
+			if repeatInterval <= 0 || r < repeatInterval {
+				repeatInterval = r
+			}
+		}
+		hi := uint16(63 - bits.LeadingZeros64(bitmap))
+		for off := uint16(0); off <= hi && fastCount < len(fastRtx); off++ {
+			if off > 0 && (bitmap&(uint64(1)<<(off-1))) != 0 {
+				continue
+			}
+			higher := bits.OnesCount64(bitmap >> off)
+			if higher < 2 {
+				break
+			}
+			sn := cumAck + off
+			info, exists := a.sndBuf[sn]
+			if !exists || !info.Dispatched {
+				continue
+			}
+			age := now.Sub(info.LastSentAt)
+			if !((higher >= 3 && age >= minDelay) || (higher == 2 && age >= 2*minDelay)) {
+				continue
+			}
+			if !info.LastNackSentAt.IsZero() && now.Sub(info.LastNackSentAt) < repeatInterval {
+				continue
+			}
+			fastRtx[fastCount].sn = sn
+			fastRtx[fastCount].data = append([]byte(nil), info.Data...)
+			fastRtx[fastCount].compressionType = info.CompressionType
+			fastRtx[fastCount].ttl = info.TTL
+			fastRtx[fastCount].prevNackSentAt = info.LastNackSentAt
+			fastRtx[fastCount].prevEligible = info.SampleEligible
+			info.LastNackSentAt = now
+			info.SampleEligible = false
+			fastCount++
+		}
+	}
+
+	shouldSignalWindow := false
+	closeReadReceived := false
+	needSettleDrain := false
+	if handled {
+		a.sndBufLen.Store(int32(len(a.sndBuf)))
+		if a.deferredClose || a.state == StateDraining {
+			a.noteDrainProgressLocked(now)
+			needSettleDrain = true
+		}
+		if len(a.sndBuf) < a.limit {
+			shouldSignalWindow = true
+		}
+		closeReadReceived = a.closeReadReceived
+	}
+	a.mu.Unlock()
+
+	if shouldSignalWindow {
+		a.signalWindowNotFull()
+	}
+	if len(toRemove) > 0 {
+		if remover, ok := a.enqueuer.(queuedDataRemover); ok {
+			for _, sn := range toRemove {
+				remover.RemoveQueuedData(sn)
+			}
+		}
+	}
+	for i := 0; i < fastCount; i++ {
+		fr := &fastRtx[i]
+		ok := a.enqueuer.PushTXPacket(
+			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_RESEND),
+			Enums.PACKET_STREAM_RESEND,
+			fr.sn, 0, 0, fr.compressionType, fr.ttl, fr.data,
+		)
+		if !ok {
+			a.mu.Lock()
+			if info, exists := a.sndBuf[fr.sn]; exists && info.LastNackSentAt.Equal(now) {
+				info.LastNackSentAt = fr.prevNackSentAt
+				info.SampleEligible = fr.prevEligible
+			}
+			a.mu.Unlock()
+		}
+	}
+	if handled {
+		if closeReadReceived {
+			a.tryFinalizeRemoteEOF()
+		}
+		if needSettleDrain {
+			a.settleTerminalDrain()
+		}
 	}
 	return handled
 }
@@ -2142,6 +2563,13 @@ func (a *ARQ) maybeSendDataNacksAt(sn uint16, now time.Time) {
 	if diff == 0 || diff >= 32768 {
 		a.mu.Unlock()
 		return
+	}
+	if a.sackEnabled.Load() {
+		cumAck := a.rcvNxt + uint16(a.contiguousReadyLocked())
+		if cdiff := uint16(sn - cumAck); cdiff == 0 || cdiff <= 64 || cdiff >= 32768 {
+			a.mu.Unlock()
+			return
+		}
 	}
 
 	a.pruneDataNackStateLocked(rcvNxt)

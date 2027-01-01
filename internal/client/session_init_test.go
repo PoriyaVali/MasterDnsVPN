@@ -150,9 +150,6 @@ func TestApplySessionInitPacketAppliesServerClientPolicy(t *testing.T) {
 	if cap(c.plannerQueue) != 96 {
 		t.Fatalf("unexpected planner queue capacity: got=%d want=%d", cap(c.plannerQueue), 96)
 	}
-	if cap(c.encodedTXChannel) != 96 {
-		t.Fatalf("unexpected writer queue capacity: got=%d want=%d", cap(c.encodedTXChannel), 96)
-	}
 	if cap(c.rxChannel) != c.cfg.EffectiveRXChannelSize() {
 		t.Fatalf("unexpected rx channel capacity: got=%d want=%d", cap(c.rxChannel), c.cfg.EffectiveRXChannelSize())
 	}

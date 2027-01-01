@@ -42,6 +42,10 @@ func NewMockPacketEnqueuer() *MockPacketEnqueuer {
 	}
 }
 
+func (m *MockPacketEnqueuer) HasPendingTX() bool {
+	return m != nil && len(m.Packets) > 0
+}
+
 func (m *MockPacketEnqueuer) PushTXPacket(priority int, packetType uint8, sequenceNum uint16, fragmentID uint8, totalFragments uint8, compressionType uint8, ttl time.Duration, payload []byte) bool {
 	m.mu.Lock()
 	if packetType == Enums.PACKET_STREAM_DATA_NACK {
@@ -574,6 +578,67 @@ func TestARQ_ReceiveAckPurgesQueuedDataCopy(t *testing.T) {
 	defer enqueuer.mu.Unlock()
 	if len(enqueuer.removedSeqs) != 1 || enqueuer.removedSeqs[0] != 7 {
 		t.Fatalf("expected queued data purge for seq 7, got %#v", enqueuer.removedSeqs)
+	}
+}
+
+func TestARQ_ReceiveAckSkipsRemoveQueuedDataWhenDispatchedOnce(t *testing.T) {
+	enqueuer := NewMockPacketEnqueuer()
+	a := NewARQ(1, 1, enqueuer, nil, 1000, &testLogger{t}, Config{
+		WindowSize: 100,
+		RTO:        0.1,
+		MaxRTO:     0.5,
+	})
+	now := time.Now()
+	a.mu.Lock()
+	a.sndBuf[1] = &arqDataItem{
+		Data:           []byte("clean"),
+		CreatedAt:      now.Add(-50 * time.Millisecond),
+		LastSentAt:     now.Add(-50 * time.Millisecond),
+		Dispatched:     true,
+		SampleEligible: true,
+		CurrentRTO:     a.rto,
+	}
+	a.sndBuf[2] = &arqDataItem{
+		Data:       []byte("retried"),
+		CreatedAt:  now.Add(-50 * time.Millisecond),
+		LastSentAt: now.Add(-50 * time.Millisecond),
+		Dispatched: true,
+		Retries:    1,
+		CurrentRTO: a.rto,
+	}
+	a.sndBuf[3] = &arqDataItem{
+		Data:           []byte("nacked"),
+		CreatedAt:      now.Add(-50 * time.Millisecond),
+		LastSentAt:     now.Add(-50 * time.Millisecond),
+		Dispatched:     true,
+		LastNackSentAt: now.Add(-10 * time.Millisecond),
+		CurrentRTO:     a.rto,
+	}
+	a.sndBufLen.Store(3)
+	a.mu.Unlock()
+
+	if !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 1) {
+		t.Fatal("expected ReceiveAck for seq 1")
+	}
+	a.mu.RLock()
+	rtoInit := a.dataAdaptiveRTO.initialized
+	a.mu.RUnlock()
+	if !rtoInit {
+		t.Fatal("expected adaptive RTO to be updated inline")
+	}
+	enqueuer.mu.Lock()
+	if len(enqueuer.removedSeqs) != 0 {
+		t.Fatalf("expected dispatched single-attempt ACK to skip RemoveQueuedData, got %v", enqueuer.removedSeqs)
+	}
+	enqueuer.mu.Unlock()
+
+	if !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 2) || !a.ReceiveAck(Enums.PACKET_STREAM_DATA_ACK, 3) {
+		t.Fatal("expected ReceiveAck for retried and nacked seqs")
+	}
+	enqueuer.mu.Lock()
+	defer enqueuer.mu.Unlock()
+	if len(enqueuer.removedSeqs) != 2 || enqueuer.removedSeqs[0] != 2 || enqueuer.removedSeqs[1] != 3 {
+		t.Fatalf("expected RemoveQueuedData for [2 3], got %v", enqueuer.removedSeqs)
 	}
 }
 

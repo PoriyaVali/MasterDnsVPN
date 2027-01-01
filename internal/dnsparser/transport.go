@@ -86,11 +86,18 @@ func BuildTunnelTXTQuestionPacket(domain string, encodedFrame []byte, qType uint
 }
 
 func BuildTunnelTXTQuestionPacketPrepared(normalizedDomain string, domainQname []byte, encodedFrame []byte, qType uint16, ednsUDPSize uint16) ([]byte, error) {
+	return BuildTunnelTXTQuestionPacketPreparedInto(nil, normalizedDomain, domainQname, encodedFrame, qType, ednsUDPSize)
+}
+
+// BuildTunnelTXTQuestionPacketPreparedInto is BuildTunnelTXTQuestionPacketPrepared
+// writing into dst's storage when it is large enough. All header and OPT bytes
+// are explicitly written so stale bytes in dst never leak onto the wire.
+func BuildTunnelTXTQuestionPacketPreparedInto(dst []byte, normalizedDomain string, domainQname []byte, encodedFrame []byte, qType uint16, ednsUDPSize uint16) ([]byte, error) {
 	if normalizedDomain == "" || len(domainQname) == 0 {
 		return nil, ErrInvalidName
 	}
 	if len(encodedFrame) == 0 {
-		return buildTXTQuestionPacketPrepared(domainQname, qType, ednsUDPSize), nil
+		return buildTXTQuestionPacketPreparedInto(dst, domainQname, qType, ednsUDPSize), nil
 	}
 
 	if encodedQNameLen(len(encodedFrame), len(normalizedDomain)) > maxDNSNameLen {
@@ -107,10 +114,17 @@ func BuildTunnelTXTQuestionPacketPrepared(normalizedDomain string, domainQname [
 		optLen = 11
 	}
 
-	packet := make([]byte, dnsHeaderSize+qnameLen+4+optLen)
+	totalLen := dnsHeaderSize + qnameLen + 4 + optLen
+	var packet []byte
+	if cap(dst) >= totalLen {
+		packet = dst[:totalLen]
+	} else {
+		packet = make([]byte, totalLen)
+	}
 	binary.BigEndian.PutUint16(packet[0:2], nextDNSRequestID())
 	binary.BigEndian.PutUint16(packet[2:4], 0x0100)
 	binary.BigEndian.PutUint16(packet[4:6], 1)
+	binary.BigEndian.PutUint32(packet[6:10], 0)
 	binary.BigEndian.PutUint16(packet[10:12], arCount)
 
 	offset := dnsHeaderSize
@@ -135,6 +149,7 @@ func BuildTunnelTXTQuestionPacketPrepared(normalizedDomain string, domainQname [
 		offset += 2
 		binary.BigEndian.PutUint16(packet[offset:offset+2], ednsUDPSize)
 		offset += 2
+		binary.BigEndian.PutUint32(packet[offset:offset+4], 0)
 		offset += 4
 		binary.BigEndian.PutUint16(packet[offset:offset+2], 0)
 	}
@@ -156,6 +171,10 @@ func PrepareTunnelDomainQname(domain string) (string, []byte, error) {
 }
 
 func buildTXTQuestionPacketPrepared(qname []byte, qType uint16, ednsUDPSize uint16) []byte {
+	return buildTXTQuestionPacketPreparedInto(nil, qname, qType, ednsUDPSize)
+}
+
+func buildTXTQuestionPacketPreparedInto(dst []byte, qname []byte, qType uint16, ednsUDPSize uint16) []byte {
 	requestID := nextDNSRequestID()
 
 	arCount := uint16(0)
@@ -165,10 +184,17 @@ func buildTXTQuestionPacketPrepared(qname []byte, qType uint16, ednsUDPSize uint
 		optLen = 11
 	}
 
-	packet := make([]byte, dnsHeaderSize+len(qname)+4+optLen)
+	totalLen := dnsHeaderSize + len(qname) + 4 + optLen
+	var packet []byte
+	if cap(dst) >= totalLen {
+		packet = dst[:totalLen]
+	} else {
+		packet = make([]byte, totalLen)
+	}
 	binary.BigEndian.PutUint16(packet[0:2], requestID)
 	binary.BigEndian.PutUint16(packet[2:4], 0x0100)
 	binary.BigEndian.PutUint16(packet[4:6], 1)
+	binary.BigEndian.PutUint32(packet[6:10], 0)
 	binary.BigEndian.PutUint16(packet[10:12], arCount)
 
 	offset := dnsHeaderSize
@@ -184,6 +210,7 @@ func buildTXTQuestionPacketPrepared(qname []byte, qType uint16, ednsUDPSize uint
 		offset += 2
 		binary.BigEndian.PutUint16(packet[offset:offset+2], ednsUDPSize)
 		offset += 2
+		binary.BigEndian.PutUint32(packet[offset:offset+4], 0)
 		offset += 4
 		binary.BigEndian.PutUint16(packet[offset:offset+2], 0)
 	}
@@ -257,6 +284,16 @@ func BuildTXTResponsePacket(questionPacket []byte, answerName string, answerPayl
 }
 
 func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet VpnProto.Packet, baseEncode bool) ([]byte, error) {
+	return buildVPNResponsePacketImpl(nil, questionPacket, answerName, false, packet, baseEncode)
+}
+
+// BuildVPNResponsePacketQ0Into builds a plaintext VPN TXT response using the
+// question-0 compression pointer (0xC0 0x0C) directly, skipping name parsing.
+func BuildVPNResponsePacketQ0Into(dst, questionPacket []byte, packet VpnProto.Packet, baseEncode bool) ([]byte, error) {
+	return buildVPNResponsePacketImpl(dst, questionPacket, "", true, packet, baseEncode)
+}
+
+func buildVPNResponsePacketImpl(dst, questionPacket []byte, answerName string, useQuestionPtr bool, packet VpnProto.Packet, baseEncode bool) ([]byte, error) {
 	scratch := getResponseScratch()
 	defer putResponseScratch(scratch)
 	rawFrame, err := VpnProto.BuildRawAutoInto(*scratch, VpnProto.BuildOptions{
@@ -276,7 +313,7 @@ func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet Vpn
 	}
 
 	*scratch = rawFrame[:0]
-	return buildTXTResponse(nil, questionPacket, answerName, rawFrame, baseEncode)
+	return buildTXTResponseImpl(dst, questionPacket, answerName, useQuestionPtr, rawFrame, baseEncode)
 }
 
 // responseScratch holds a frame (and its base64 text) while a response is
@@ -305,6 +342,10 @@ func putResponseScratch(b *[]byte) {
 // header and a chunk byte for every extra string, and a resolver cannot
 // reorder or drop part of it.
 func buildTXTResponse(dst, questionPacket []byte, answerName string, data []byte, baseEncode bool) ([]byte, error) {
+	return buildTXTResponseImpl(dst, questionPacket, answerName, false, data, baseEncode)
+}
+
+func buildTXTResponseImpl(dst, questionPacket []byte, answerName string, useQuestionPtr bool, data []byte, baseEncode bool) ([]byte, error) {
 	if baseEncode {
 		scratch := getResponseScratch()
 		defer putResponseScratch(scratch)
@@ -332,9 +373,15 @@ func buildTXTResponse(dst, questionPacket []byte, answerName string, data []byte
 	header := parseHeader(questionPacket)
 	questionBytes, questionCount, questionEndOffset := extractQuestionSection(questionPacket, header)
 	optStart, optLen := findOPTRecordRange(questionPacket, header, questionEndOffset)
-	nameBytes, err := responseAnswerNameBytes(questionPacket, questionBytes, answerName)
-	if err != nil {
-		return nil, err
+	var nameBytes []byte
+	var err error
+	if useQuestionPtr && len(questionBytes) > 0 {
+		nameBytes = questionNamePointer
+	} else {
+		nameBytes, err = responseAnswerNameBytes(questionPacket, questionBytes, answerName)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	size := dnsHeaderSize + len(questionBytes) + len(nameBytes) + 10 + rdataLen + optLen
@@ -540,32 +587,148 @@ func ExtractVPNResponse(packet []byte, baseEncoded bool) (VpnProto.Packet, error
 	return assembleVPNResponse(rawAnswers, baseEncoded)
 }
 
+// ExtractScratch holds reusable buffers for ExtractVPNResponseWithScratch.
+// A single ExtractScratch must only be used by one goroutine at a time.
+type ExtractScratch struct {
+	txtBuf   []byte
+	b64Buf   []byte
+	plainBuf []byte
+}
+
 // ExtractVPNResponseWith is ExtractVPNResponse for a client that may hold
 // session v2 keys. open, when non-nil, is offered the reassembled answer first;
 // if it authenticates, the frame inside is the packet and sealed is true.
 // Otherwise the answer is read as a plain v1 frame and sealed is false - the
 // caller decides what, if anything, it accepts unsealed.
 func ExtractVPNResponseWith(packet []byte, baseEncoded bool, open func([]byte) ([]byte, bool)) (VpnProto.Packet, bool, error) {
-	parsed, err := ParsePacket(packet)
+	var openScratch func(dst, blob []byte) ([]byte, bool)
+	if open != nil {
+		openScratch = func(_, blob []byte) ([]byte, bool) {
+			return open(blob)
+		}
+	}
+	return ExtractVPNResponseWithScratch(packet, baseEncoded, openScratch, nil)
+}
+
+// ExtractVPNResponseWithScratch is ExtractVPNResponseWith without allocating
+// Question/Answer name strings or per-packet TXT/base64/plaintext buffers.
+// When scratch is non-nil, the returned packet's Payload may alias scratch
+// storage until the next call with the same scratch.
+func ExtractVPNResponseWithScratch(
+	packet []byte,
+	baseEncoded bool,
+	open func(dst, blob []byte) ([]byte, bool),
+	scratch *ExtractScratch,
+) (VpnProto.Packet, bool, error) {
+	return ExtractVPNResponseWithSessionScratch(packet, baseEncoded, open, 0, 0, false, scratch)
+}
+
+// ExtractVPNResponseWithSessionScratch decodes a DNS TXT response, accepting
+// compact V2 inner frames (leading 0x00 byte) only when open authenticated the
+// envelope and allowCompact && sessionID != 0.
+func ExtractVPNResponseWithSessionScratch(
+	packet []byte,
+	baseEncoded bool,
+	open func(dst, blob []byte) ([]byte, bool),
+	sessionID uint8,
+	sessionCookie uint8,
+	allowCompact bool,
+	scratch *ExtractScratch,
+) (VpnProto.Packet, bool, error) {
+	if len(packet) < dnsHeaderSize {
+		return VpnProto.Packet{}, false, ErrPacketTooShort
+	}
+
+	header := parseHeader(packet)
+	offset, err := skipQuestions(packet, dnsHeaderSize, int(header.QDCount))
 	if err != nil {
 		return VpnProto.Packet{}, false, err
 	}
 
-	rawAnswers := extractTXTAnswerPayloads(parsed)
+	var rawAnswersArr [8][]byte
+	rawAnswers := rawAnswersArr[:0]
+	for range int(header.ANCount) {
+		nextOffset, err := skipName(packet, offset)
+		if err != nil {
+			return VpnProto.Packet{}, false, ErrInvalidAnswer
+		}
+		if nextOffset+10 > len(packet) {
+			return VpnProto.Packet{}, false, ErrInvalidAnswer
+		}
+		rType := binary.BigEndian.Uint16(packet[nextOffset : nextOffset+2])
+		rdLen := int(binary.BigEndian.Uint16(packet[nextOffset+8 : nextOffset+10]))
+		rDataStart := nextOffset + 10
+		end := rDataStart + rdLen
+		if end > len(packet) {
+			return VpnProto.Packet{}, false, ErrInvalidAnswer
+		}
+		if rType == Enums.DNS_RECORD_TYPE_TXT {
+			rData := packet[rDataStart:end]
+			var raw []byte
+			if scratch != nil && len(rawAnswers) == 0 {
+				raw, scratch.txtBuf = extractTXTBytesInto(scratch.txtBuf[:0], rData)
+			} else {
+				raw = extractTXTBytes(rData)
+			}
+			if len(raw) > 0 {
+				rawAnswers = append(rawAnswers, raw)
+			}
+		}
+		offset = end
+	}
+
+	offset, err = skipResourceRecords(packet, offset, int(header.NSCount))
+	if err != nil {
+		return VpnProto.Packet{}, false, err
+	}
+	if _, err = skipResourceRecords(packet, offset, int(header.ARCount)); err != nil {
+		return VpnProto.Packet{}, false, err
+	}
+
 	if len(rawAnswers) == 0 {
 		return VpnProto.Packet{}, false, ErrTXTAnswerMissing
 	}
 
-	if open != nil {
-		if blob, err := assembleSealedBlob(rawAnswers, baseEncoded); err == nil {
-			if frame, ok := open(blob); ok {
-				vpnPacket, err := VpnProto.ParseInflated(frame)
+	if open != nil && len(rawAnswers) == 1 {
+		blob := rawAnswers[0]
+		decodeOK := true
+		if baseEncoded {
+			var b64Dst []byte
+			if scratch != nil {
+				b64Dst = scratch.b64Buf[:0]
+			}
+			decoded, err := baseCodec.DecodeRawBase64Into(b64Dst, blob)
+			if err != nil {
+				decodeOK = false
+			} else {
+				if scratch != nil {
+					scratch.b64Buf = decoded
+				}
+				blob = decoded
+			}
+		}
+		if decodeOK {
+			var plainDst []byte
+			if scratch != nil {
+				plainDst = scratch.plainBuf[:0]
+			}
+			if frame, ok := open(plainDst, blob); ok {
+				if scratch != nil {
+					scratch.plainBuf = frame
+				}
+				var vpnPacket VpnProto.Packet
+				var err error
+				if allowCompact && sessionID != 0 && len(frame) >= 2 && frame[0] == 0x00 {
+					vpnPacket, err = VpnProto.ParseCompactInflated(sessionID, sessionCookie, frame[1:])
+				} else {
+					vpnPacket, err = VpnProto.ParseInflated(frame)
+				}
 				return vpnPacket, err == nil, err
 			}
 		}
 	}
 
-	vpnPacket, err := assembleVPNResponse(rawAnswers, baseEncoded)
+	vpnPacket, err := assembleVPNResponseWithScratch(rawAnswers, baseEncoded, scratch)
 	return vpnPacket, false, err
 }
 
@@ -581,6 +744,12 @@ func BuildSealedVPNResponsePacket(questionPacket []byte, answerName string, seal
 // possible. dst must not overlap questionPacket or sealed.
 func BuildSealedVPNResponsePacketInto(dst, questionPacket []byte, answerName string, sealed []byte, baseEncode bool) ([]byte, error) {
 	return buildTXTResponse(dst, questionPacket, answerName, sealed, baseEncode)
+}
+
+// BuildSealedVPNResponsePacketQ0Into builds a sealed VPN TXT response using the
+// question-0 compression pointer (0xC0 0x0C) directly, skipping name checks.
+func BuildSealedVPNResponsePacketQ0Into(dst, questionPacket []byte, sealed []byte, baseEncode bool) ([]byte, error) {
+	return buildTXTResponseImpl(dst, questionPacket, "", true, sealed, baseEncode)
 }
 
 // assembleSealedBlob reads a sealed answer back: always one record, its
@@ -838,11 +1007,16 @@ func extractTXTAnswerPayloads(parsed Packet) [][]byte {
 }
 
 func extractTXTBytes(rData []byte) []byte {
+	out, _ := extractTXTBytesInto(nil, rData)
+	return out
+}
+
+func extractTXTBytesInto(dst []byte, rData []byte) ([]byte, []byte) {
 	if len(rData) == 0 {
-		return nil
+		return nil, dst
 	}
 	if int(rData[0])+1 == len(rData) {
-		return rData[1:]
+		return rData[1:], dst
 	}
 
 	totalLen := 0
@@ -861,10 +1035,15 @@ func extractTXTBytes(rData []byte) []byte {
 	}
 
 	if totalLen == 0 {
-		return nil
+		return nil, dst
 	}
 
-	out := make([]byte, totalLen)
+	var out []byte
+	if cap(dst) >= totalLen {
+		out = dst[:totalLen]
+	} else {
+		out = make([]byte, totalLen)
+	}
 	writeOffset := 0
 	for offset := 0; offset < len(rData); {
 		size := int(rData[offset])
@@ -879,16 +1058,27 @@ func extractTXTBytes(rData []byte) []byte {
 		writeOffset += copy(out[writeOffset:], rData[offset:offset+size])
 		offset += size
 	}
-	return out
+	return out, out
 }
 
 func assembleVPNResponse(rawAnswers [][]byte, baseEncoded bool) (VpnProto.Packet, error) {
+	return assembleVPNResponseWithScratch(rawAnswers, baseEncoded, nil)
+}
+
+func assembleVPNResponseWithScratch(rawAnswers [][]byte, baseEncoded bool, scratch *ExtractScratch) (VpnProto.Packet, error) {
 	if len(rawAnswers) == 1 {
 		raw := rawAnswers[0]
 		if baseEncoded {
-			decoded, err := baseCodec.DecodeRawBase64(raw)
+			var b64Dst []byte
+			if scratch != nil {
+				b64Dst = scratch.b64Buf[:0]
+			}
+			decoded, err := baseCodec.DecodeRawBase64Into(b64Dst, raw)
 			if err != nil {
 				return VpnProto.Packet{}, err
+			}
+			if scratch != nil {
+				scratch.b64Buf = decoded
 			}
 			raw = decoded
 		}

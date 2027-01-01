@@ -83,16 +83,23 @@ func New(maxRecords int, cacheTTL time.Duration, pendingTimeout time.Duration) *
 	if pendingTimeout <= 0 {
 		pendingTimeout = 30 * time.Second
 	}
-	s := &Store{
+	return &Store{
 		maxRecords:     maxRecords,
 		cacheTTL:       cacheTTL,
 		pendingTimeout: pendingTimeout,
 	}
-	for i := 0; i < shardCount; i++ {
-		s.shards[i].items = make(map[string]*list.Element, maxRecords/shardCount+1)
-		s.shards[i].order = list.New()
+}
+
+func (s *Store) ensureShardLocked(sh *shard) {
+	if sh.items != nil {
+		return
 	}
-	return s
+	hint := s.maxRecords/shardCount + 1
+	if hint > 16 {
+		hint = 16
+	}
+	sh.items = make(map[string]*list.Element, hint)
+	sh.order = list.New()
 }
 
 func BuildKey(domain string, qType uint16, qClass uint16) string {
@@ -176,6 +183,7 @@ func (s *Store) LookupOrCreatePending(key string, domain string, qType uint16, q
 		LastUsedAt:     now,
 		LastDispatchAt: now,
 	}
+	s.ensureShardLocked(shard)
 	element := shard.order.PushBack(&cacheNode{key: key, entry: entry})
 	shard.items[key] = element
 	s.pendingTotal.Add(1)
@@ -278,6 +286,7 @@ func (s *Store) SetReady(key string, domain string, qType uint16, qClass uint16,
 		ExpiresAt:     expiresAt,
 		Response:      normalized,
 	}
+	s.ensureShardLocked(shard)
 	element := shard.order.PushBack(&cacheNode{key: key, entry: entry})
 	shard.items[key] = element
 	s.dirty.Add(1)
@@ -322,6 +331,10 @@ func (s *Store) ClearPending() {
 	for i := 0; i < shardCount; i++ {
 		shard := &s.shards[i]
 		shard.mu.Lock()
+		if shard.order == nil {
+			shard.mu.Unlock()
+			continue
+		}
 		for element := shard.order.Front(); element != nil; {
 			next := element.Next()
 			node := element.Value.(*cacheNode)
@@ -421,8 +434,8 @@ func (s *Store) LoadFromFile(path string, now time.Time) (int, error) {
 	s.pendingTotal.Store(0)
 	for i := 0; i < shardCount; i++ {
 		s.shards[i].mu.Lock()
-		s.shards[i].items = make(map[string]*list.Element, s.maxRecords/shardCount+1)
-		s.shards[i].order.Init()
+		s.shards[i].items = nil
+		s.shards[i].order = nil
 		s.shards[i].mu.Unlock()
 	}
 
@@ -451,6 +464,7 @@ func (s *Store) LoadFromFile(path string, now time.Time) (int, error) {
 		shardIdx := getShardIndex(key)
 		shard := &s.shards[shardIdx]
 		shard.mu.Lock()
+		s.ensureShardLocked(shard)
 		element := shard.order.PushBack(&cacheNode{key: key, entry: entry})
 		shard.items[key] = element
 		shard.mu.Unlock()
@@ -500,10 +514,12 @@ func (s *Store) SaveToFile(path string, now time.Time) (int, error) {
 	for i := 0; i < shardCount; i++ {
 		shard := &s.shards[i]
 		shard.mu.RLock()
-		for element := shard.order.Front(); element != nil; element = element.Next() {
-			node := element.Value.(*cacheNode)
-			if node.entry.Status == StatusReady && !s.isExpired(&node.entry, now) {
-				total++
+		if shard.order != nil {
+			for element := shard.order.Front(); element != nil; element = element.Next() {
+				node := element.Value.(*cacheNode)
+				if node.entry.Status == StatusReady && !s.isExpired(&node.entry, now) {
+					total++
+				}
 			}
 		}
 		shard.mu.RUnlock()
@@ -517,14 +533,16 @@ func (s *Store) SaveToFile(path string, now time.Time) (int, error) {
 	for i := 0; i < shardCount; i++ {
 		shard := &s.shards[i]
 		shard.mu.RLock()
-		for element := shard.order.Front(); element != nil; element = element.Next() {
-			node := element.Value.(*cacheNode)
-			if node.entry.Status == StatusReady && !s.isExpired(&node.entry, now) {
-				if err = writeBinaryEntry(bw, node.key, &node.entry); err != nil {
-					shard.mu.RUnlock()
-					return saved, err
+		if shard.order != nil {
+			for element := shard.order.Front(); element != nil; element = element.Next() {
+				node := element.Value.(*cacheNode)
+				if node.entry.Status == StatusReady && !s.isExpired(&node.entry, now) {
+					if err = writeBinaryEntry(bw, node.key, &node.entry); err != nil {
+						shard.mu.RUnlock()
+						return saved, err
+					}
+					saved++
 				}
-				saved++
 			}
 		}
 		shard.mu.RUnlock()

@@ -131,7 +131,7 @@ func (c *Client) new_stream(streamID uint16, conn net.Conn, targetPayload []byte
 	}
 
 	// Initialize and start the highly-optimized ARQ engine (Ported from Python)
-	mtu := c.uploadPayloadMTU()
+	mtu := c.streamUploadPayloadMTU()
 	if mtu <= 0 {
 		mtu = 1200 // Safe default
 	}
@@ -142,6 +142,7 @@ func (c *Client) new_stream(streamID uint16, conn net.Conn, targetPayload []byte
 		MaxRTO:                      c.cfg.ARQMaxRTOSeconds,
 		StartPaused:                 conn != nil && streamID != 0 && (c.cfg.ProtocolType == "SOCKS5" || c.cfg.ProtocolType == "TCP"),
 		EnableControlReliability:    true,
+		EnableSACK:                  c.hasServerCap(VpnProto.SessionCapSACK),
 		ControlRTO:                  c.cfg.ARQControlInitialRTOSeconds,
 		ControlMaxRTO:               c.cfg.ARQControlMaxRTOSeconds,
 		ControlMaxRetries:           c.cfg.ARQMaxControlRetries,
@@ -184,6 +185,11 @@ func (c *Client) new_stream(streamID uint16, conn net.Conn, targetPayload []byte
 	}
 
 	return s
+}
+
+// HasPendingTX reports whether the stream currently has queued outbound packets.
+func (s *Stream_client) HasPendingTX() bool {
+	return s != nil && s.txQueue != nil && s.txQueue.FastSize() > 0
 }
 
 // PushTXPacket adds a packet to the appropriate priority queue if it's not a duplicate.
@@ -261,10 +267,90 @@ func (s *Stream_client) PushTXPacket(priority int, packetType uint8, sequenceNum
 	return true
 }
 
+// PushOrReplaceSACK queues a single coalesced SACK frame per stream, replacing
+// any previously queued SACK for this stream.
+func (s *Stream_client) PushOrReplaceSACK(priority int, cumAck uint16, payload []byte) bool {
+	if s == nil || s.txQueue == nil {
+		return false
+	}
+	priority = Enums.NormalizePacketPriority(Enums.PACKET_STREAM_SACK, priority)
+	key := Enums.PacketTypeStreamKey(s.StreamID, Enums.PACKET_STREAM_SACK)
+
+	p := txPacketPool.Get().(*clientStreamTXPacket)
+	p.PacketType = Enums.PACKET_STREAM_SACK
+	p.SequenceNum = cumAck
+	p.FragmentID = 0
+	p.TotalFragments = 0
+	p.CompressionType = 0
+	p.Payload = payload
+	p.CreatedAt = time.Now()
+	p.TTL = 0
+	p.RetryCount = 0
+	p.Scheduled = false
+	p.isControlCounted.Store(false)
+
+	s.txQueueMu.Lock()
+	if old, removed := s.txQueue.RemoveByKey(key); removed {
+		s.ReleaseTXPacket(old)
+	}
+	ok := s.txQueue.Push(priority, key, p)
+	s.txQueueMu.Unlock()
+	if !ok {
+		s.ReleaseTXPacket(p)
+		return false
+	}
+
+	if s.client != nil && s.client.dispatchSignal != nil {
+		select {
+		case s.client.dispatchSignal <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+// PeekTXMetadata returns header metadata for the next queued packet without
+// exposing the pooled packet pointer outside txQueueMu.
+func (s *Stream_client) PeekTXMetadata() (packetType uint8, payloadLen int, fragID uint8, totalFrags uint8, ok bool) {
+	if s == nil || s.txQueue == nil {
+		return 0, 0, 0, 0, false
+	}
+	s.txQueueMu.Lock()
+	p, _, found := s.txQueue.Peek()
+	if found && p != nil {
+		packetType = p.PacketType
+		payloadLen = len(p.Payload)
+		fragID = p.FragmentID
+		totalFrags = p.TotalFragments
+		ok = true
+	}
+	s.txQueueMu.Unlock()
+	return packetType, payloadLen, fragID, totalFrags, ok
+}
+
+// PopAnyTXPacket removes the first packet matching predicate under txQueueMu
+// and notifies ARQ outside the queue lock.
+func (s *Stream_client) PopAnyTXPacket(maxPriority int, predicate func(*clientStreamTXPacket) bool, keyFn func(*clientStreamTXPacket) uint64) (*clientStreamTXPacket, bool) {
+	if s == nil || s.txQueue == nil {
+		return nil, false
+	}
+	s.txQueueMu.Lock()
+	popped, ok := s.txQueue.PopAnyIf(maxPriority, predicate, keyFn)
+	s.txQueueMu.Unlock()
+	if ok && popped != nil {
+		s.NoteTXPacketDequeued(popped)
+	}
+	return popped, ok
+}
+
 // PopNextTXPacket retrieves the highest priority packet from the queues.
 func (s *Stream_client) PopNextTXPacket() (*clientStreamTXPacket, int, bool) {
-	// Delegate to MLQ
+	if s == nil || s.txQueue == nil {
+		return nil, 0, false
+	}
+	s.txQueueMu.Lock()
 	packet, priority, ok := s.txQueue.Pop()
+	s.txQueueMu.Unlock()
 	if ok && packet != nil {
 		s.NoteTXPacketDequeued(packet)
 	}
@@ -288,8 +374,14 @@ func (s *Stream_client) NoteTXPacketDequeued(packet *clientStreamTXPacket) {
 
 // GetQueuedPacket checks if a packet exists in any priority queue in O(1).
 func (s *Stream_client) GetQueuedPacket(packetType uint8, sequenceNum uint16, fragmentID uint8) (*clientStreamTXPacket, bool) {
+	if s == nil || s.txQueue == nil {
+		return nil, false
+	}
 	key := Enums.PacketIdentityKey(s.StreamID, packetType, sequenceNum, fragmentID)
-	return s.txQueue.Get(key)
+	s.txQueueMu.Lock()
+	pkt, ok := s.txQueue.Get(key)
+	s.txQueueMu.Unlock()
+	return pkt, ok
 }
 
 func (s *Stream_client) RemoveQueuedData(sequenceNum uint16) bool {
@@ -610,6 +702,19 @@ func (c *Client) InitVirtualStream0() {
 	c.active_streams[streamID] = s
 	a.Start()
 	c.bumpStreamSetVersion()
+
+	if caps := c.negotiatedWave5Caps(); caps != 0 {
+		s.PushTXPacket(
+			Enums.PacketPriorityCritical,
+			Enums.PACKET_SESSION_CAPS,
+			0,
+			0,
+			0,
+			0,
+			0,
+			[]byte{caps},
+		)
+	}
 
 	c.log.Debugf("🚀 <green>Virtual Stream 0 (Control Channel) Initialized.</green>")
 }

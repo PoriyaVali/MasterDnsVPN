@@ -104,7 +104,15 @@ func EncodeLowerBase36(data []byte) string {
 }
 
 func DecodeLowerBase36(data []byte) ([]byte, error) {
+	return DecodeLowerBase36Into(nil, data)
+}
+
+// DecodeLowerBase36Into decodes data into dst when dst has enough capacity.
+func DecodeLowerBase36Into(dst, data []byte) ([]byte, error) {
 	if len(data) == 0 {
+		if dst != nil {
+			return dst[:0], nil
+		}
 		return []byte{}, nil
 	}
 
@@ -113,7 +121,12 @@ func DecodeLowerBase36(data []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, totalBytes)
+	var out []byte
+	if cap(dst) >= totalBytes {
+		out = dst[:totalBytes]
+	} else {
+		out = make([]byte, totalBytes)
+	}
 	offset := 0
 	src := data
 

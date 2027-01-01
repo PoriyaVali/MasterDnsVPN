@@ -233,3 +233,17 @@ func TestMLQFastSizeTracksAllMutations(t *testing.T) {
 		t.Fatalf("expected FastSize=0 after Clear, got %d", got)
 	}
 }
+
+func BenchmarkMLQPushPop(b *testing.B) {
+	q := New[*testItem](16)
+	item := &testItem{key: 1, value: "x"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		k := uint64(i)
+		q.Push(2, k, item)
+		if _, _, ok := q.Pop(); !ok {
+			b.Fatal("pop failed")
+		}
+	}
+}

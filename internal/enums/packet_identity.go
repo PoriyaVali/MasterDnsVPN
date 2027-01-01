@@ -61,6 +61,7 @@ func PacketIdentityKey(streamID uint16, packetType uint8, sequenceNum uint16, fr
 		PACKET_SOCKS5_CONNECTED,
 		PACKET_SOCKS5_CONNECTED_ACK,
 		PACKET_PACKED_CONTROL_BLOCKS,
+		PACKET_BUNDLED_FRAMES,
 		PACKET_ERROR_DROP,
 		PACKET_PING,
 		PACKET_PONG:
@@ -68,7 +69,9 @@ func PacketIdentityKey(streamID uint16, packetType uint8, sequenceNum uint16, fr
 
 	// Session control packets should have at most one queued copy per stream owner.
 	case PACKET_SESSION_CLOSE,
-		PACKET_SESSION_BUSY:
+		PACKET_SESSION_BUSY,
+		PACKET_STREAM_SACK,
+		PACKET_SESSION_CAPS:
 		return PacketTypeStreamKey(streamID, packetType)
 
 	default:

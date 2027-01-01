@@ -31,6 +31,11 @@ func Decode(data []byte) ([]byte, error) {
 	return DecodeLowerBase36(data)
 }
 
+// DecodeInto decodes data into dst when dst has enough capacity.
+func DecodeInto(dst, data []byte) ([]byte, error) {
+	return DecodeLowerBase36Into(dst, data)
+}
+
 // DecodeString decodes data from a string using the current active encoding scheme
 func DecodeString(data string) ([]byte, error) {
 	// To switch to Base36, change this to: return DecodeLowerBase36String(data)

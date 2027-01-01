@@ -27,31 +27,63 @@ const (
 )
 
 func (s *Server) handlePostSessionPacket(vpnPacket VpnProto.Packet, sessionRecord *sessionRuntimeView) bool {
+	record, _ := s.sessions.Get(vpnPacket.SessionID)
+	return s.handlePostSessionPacketWithRecord(vpnPacket, record, sessionRecord)
+}
+
+func (s *Server) handlePostSessionPacketWithRecord(vpnPacket VpnProto.Packet, record *sessionRecord, sessionRecord *sessionRuntimeView) bool {
 	if s.rejectProtocolMismatchedSyn(vpnPacket.PacketType) {
 		return false
 	}
 
-	if handled := s.preprocessInboundPacket(vpnPacket); handled {
+	if vpnPacket.StreamID == 0 {
+		switch vpnPacket.PacketType {
+		case Enums.PACKET_PING:
+			return true
+		case Enums.PACKET_PACKED_CONTROL_BLOCKS:
+			s.handlePackedControlBlocksRequestWithRecord(vpnPacket, record, sessionRecord)
+			return true
+		case Enums.PACKET_SESSION_CAPS:
+			if len(vpnPacket.Payload) >= 1 && record != nil {
+				record.enablePeerCaps(vpnPacket.Payload[0] & s.sessionCapsFor(record.v2))
+			}
+			return true
+		case Enums.PACKET_BUNDLED_FRAMES:
+			s.handleBundledFramesRequestWithRecord(vpnPacket, record, sessionRecord)
+			return true
+		}
+	}
+
+	handled, stream := s.preprocessInboundPacketWithRecord(vpnPacket, record)
+	if handled {
 		return true
 	}
 
 	if vpnPacket.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS {
-		s.handlePackedControlBlocksRequest(vpnPacket, sessionRecord)
+		s.handlePackedControlBlocksRequestWithRecord(vpnPacket, record, sessionRecord)
+		return true
+	}
+	if vpnPacket.PacketType == Enums.PACKET_BUNDLED_FRAMES {
+		s.handleBundledFramesRequestWithRecord(vpnPacket, record, sessionRecord)
 		return true
 	}
 
-	s.dispatchPostSessionPacket(vpnPacket, sessionRecord)
+	s.dispatchPostSessionPacketWithStream(vpnPacket, record, stream, sessionRecord)
 	return true
 }
 
 func (s *Server) dispatchPostSessionPacket(vpnPacket VpnProto.Packet, sessionRecord *sessionRuntimeView) bool {
+	return s.dispatchPostSessionPacketWithStream(vpnPacket, nil, nil, sessionRecord)
+}
+
+func (s *Server) dispatchPostSessionPacketWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server, sessionRecord *sessionRuntimeView) bool {
 	switch vpnPacket.PacketType {
 	case Enums.PACKET_PING:
 		return true
 	case Enums.PACKET_STREAM_DATA, Enums.PACKET_STREAM_RESEND:
-		return s.handleStreamDataRequest(vpnPacket)
+		return s.handleStreamDataRequestWithStream(vpnPacket, record, stream)
 	case Enums.PACKET_STREAM_DATA_NACK:
-		return s.handleStreamDataNackRequest(vpnPacket)
+		return s.handleStreamDataNackRequestWithStream(vpnPacket, record, stream)
 	case Enums.PACKET_DNS_QUERY_REQ:
 		return s.handleDNSQueryRequest(vpnPacket, sessionRecord)
 	case Enums.PACKET_STREAM_SYN:
@@ -59,11 +91,11 @@ func (s *Server) dispatchPostSessionPacket(vpnPacket VpnProto.Packet, sessionRec
 	case Enums.PACKET_SOCKS5_SYN:
 		return s.handleSOCKS5SynRequest(vpnPacket, sessionRecord)
 	case Enums.PACKET_STREAM_CLOSE_READ:
-		return s.handleStreamCloseReadRequest(vpnPacket)
+		return s.handleStreamCloseReadRequestWithStream(vpnPacket, record, stream)
 	case Enums.PACKET_STREAM_CLOSE_WRITE:
-		return s.handleStreamCloseWriteRequest(vpnPacket)
+		return s.handleStreamCloseWriteRequestWithStream(vpnPacket, record, stream)
 	case Enums.PACKET_STREAM_RST:
-		return s.handleStreamRSTRequest(vpnPacket)
+		return s.handleStreamRSTRequestWithStream(vpnPacket, record, stream)
 	default:
 		return false
 	}
@@ -74,12 +106,16 @@ func (s *Server) enqueueMissingStreamReset(record *sessionRecord, vpnPacket VpnP
 		vpnPacket.PacketType == Enums.PACKET_STREAM_SYN ||
 		vpnPacket.PacketType == Enums.PACKET_SOCKS5_SYN ||
 		vpnPacket.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS ||
+		vpnPacket.PacketType == Enums.PACKET_BUNDLED_FRAMES ||
+		vpnPacket.PacketType == Enums.PACKET_SESSION_CAPS ||
 		vpnPacket.PacketType == Enums.PACKET_PING ||
 		vpnPacket.PacketType == Enums.PACKET_DNS_QUERY_REQ {
 		return false
 	}
 
-	if vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_ACK || vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_NACK {
+	if vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_ACK ||
+		vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_NACK ||
+		vpnPacket.PacketType == Enums.PACKET_STREAM_SACK {
 		return true
 	}
 
@@ -106,7 +142,11 @@ func (s *Server) ackRecentlyClosedStreamPacket(record *sessionRecord, vpnPacket 
 		return false
 	}
 
-	if vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_ACK || vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_NACK {
+	if vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_ACK ||
+		vpnPacket.PacketType == Enums.PACKET_STREAM_DATA_NACK ||
+		vpnPacket.PacketType == Enums.PACKET_STREAM_SACK ||
+		vpnPacket.PacketType == Enums.PACKET_BUNDLED_FRAMES ||
+		vpnPacket.PacketType == Enums.PACKET_SESSION_CAPS {
 		return true
 	}
 
@@ -160,8 +200,20 @@ func (s *Server) rejectNewStreamBecauseLimit(record *sessionRecord, vpnPacket Vp
 }
 
 func (s *Server) consumeInboundStreamAck(vpnPacket VpnProto.Packet, stream *Stream_server) bool {
+	return s.consumeInboundStreamAckWithRecord(vpnPacket, nil, stream)
+}
+
+func (s *Server) consumeInboundStreamAckWithRecord(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
 	if s == nil || stream == nil || stream.ARQ == nil {
 		return false
+	}
+
+	if vpnPacket.PacketType == Enums.PACKET_STREAM_SACK {
+		if record != nil {
+			record.enablePeerCaps(VpnProto.SessionCapSACK)
+		}
+		_ = stream.ARQ.ReceiveSack(vpnPacket.SequenceNum, VpnProto.DecodeSACKBitmap(vpnPacket.Payload))
+		return true
 	}
 
 	handledAck := stream.ARQ.HandleAckPacket(vpnPacket.PacketType, vpnPacket.SequenceNum, vpnPacket.FragmentID)
@@ -170,7 +222,10 @@ func (s *Server) consumeInboundStreamAck(vpnPacket VpnProto.Packet, stream *Stre
 	if _, ok := Enums.GetPacketCloseStream(vpnPacket.PacketType); handledAck && ok {
 		if stream.ARQ.IsClosed() {
 			stream.ClearTXQueue()
-			if record, exists := s.sessions.Get(vpnPacket.SessionID); exists && record != nil {
+			if record == nil {
+				record, _ = s.sessions.Get(vpnPacket.SessionID)
+			}
+			if record != nil {
 				record.deactivateStream(vpnPacket.StreamID)
 			}
 			s.clearDeferredPacketsForStream(vpnPacket.SessionID, vpnPacket.StreamID)
@@ -187,6 +242,10 @@ func (s *Server) consumeInboundStreamAck(vpnPacket VpnProto.Packet, stream *Stre
 }
 
 func (s *Server) queueImmediateControlAck(record *sessionRecord, packet VpnProto.Packet) bool {
+	return s.queueImmediateControlAckWithStream(record, nil, packet)
+}
+
+func (s *Server) queueImmediateControlAckWithStream(record *sessionRecord, stream *Stream_server, packet VpnProto.Packet) bool {
 	if s == nil || record == nil {
 		return false
 	}
@@ -208,7 +267,10 @@ func (s *Server) queueImmediateControlAck(record *sessionRecord, packet VpnProto
 		return s.queueSessionPacket(record.ID, ackPacket)
 	}
 
-	stream, exists := record.getStream(packet.StreamID)
+	exists := stream != nil
+	if !exists {
+		stream, exists = record.getStream(packet.StreamID)
+	}
 	if (!exists || stream == nil) && isStreamCreationPacketType(packet.PacketType) {
 		stream = record.getOrCreateStream(packet.StreamID, s.streamARQConfig(record.DownloadCompression), nil, s.log)
 		exists = stream != nil
@@ -245,13 +307,21 @@ func (s *Server) queueImmediateControlAck(record *sessionRecord, packet VpnProto
 }
 
 func (s *Server) preprocessInboundPacket(vpnPacket VpnProto.Packet) bool {
+	handled, _ := s.preprocessInboundPacketWithRecord(vpnPacket, nil)
+	return handled
+}
+
+func (s *Server) preprocessInboundPacketWithRecord(vpnPacket VpnProto.Packet, record *sessionRecord) (bool, *Stream_server) {
 	if s == nil {
-		return true
+		return true, nil
 	}
 
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return false
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return false, nil
+		}
 	}
 
 	existingStream, streamExists := record.getStream(vpnPacket.StreamID)
@@ -259,44 +329,99 @@ func (s *Server) preprocessInboundPacket(vpnPacket VpnProto.Packet) bool {
 		switch vpnPacket.PacketType {
 		case Enums.PACKET_STREAM_SYN, Enums.PACKET_SOCKS5_SYN:
 			record.enqueueOrphanReset(Enums.PACKET_STREAM_RST, vpnPacket.StreamID, 0)
-			return true
+			return true, nil
 		case Enums.PACKET_STREAM_DATA, Enums.PACKET_STREAM_RESEND:
 			record.enqueueOrphanReset(Enums.PACKET_STREAM_RST, vpnPacket.StreamID, 0)
-			return true
+			return true, nil
 		default:
 			if s.ackRecentlyClosedStreamPacket(record, vpnPacket) {
-				return true
+				return true, nil
 			}
 			if record.shouldSuppressOrphanForClosedStream(vpnPacket.StreamID, time.Now()) {
-				return true
+				return true, nil
 			}
-			return s.enqueueMissingStreamReset(record, vpnPacket)
+			return s.enqueueMissingStreamReset(record, vpnPacket), nil
 		}
 	}
 
 	if vpnPacket.StreamID != 0 && (!streamExists || existingStream == nil) {
 		if s.holdEarlyStreamData(record, vpnPacket.PacketType, vpnPacket.StreamID, vpnPacket.SequenceNum, vpnPacket.FragmentID, vpnPacket.Payload) {
-			return true
+			return true, nil
 		}
-		return s.enqueueMissingStreamReset(record, vpnPacket)
+		return s.enqueueMissingStreamReset(record, vpnPacket), nil
 	}
 
 	switch vpnPacket.PacketType {
 	case Enums.PACKET_STREAM_DATA, Enums.PACKET_STREAM_RESEND, Enums.PACKET_DNS_QUERY_REQ, Enums.PACKET_STREAM_SYN, Enums.PACKET_SOCKS5_SYN:
 	default:
-		_ = s.queueImmediateControlAck(record, vpnPacket)
+		_ = s.queueImmediateControlAckWithStream(record, existingStream, vpnPacket)
 	}
 
-	if s.consumeInboundStreamAck(vpnPacket, existingStream) {
+	if s.consumeInboundStreamAckWithRecord(vpnPacket, record, existingStream) {
+		return true, existingStream
+	}
+
+	return false, existingStream
+}
+
+func (s *Server) handleBundledFramesRequestWithRecord(vpnPacket VpnProto.Packet, record *sessionRecord, sessionRecord *sessionRuntimeView) bool {
+	if sessionRecord == nil || len(vpnPacket.Payload) == 0 {
+		return false
+	}
+	if record == nil {
+		record, _ = s.sessions.Get(vpnPacket.SessionID)
+	}
+	if record != nil {
+		record.enablePeerCaps(VpnProto.SessionCapBundling)
+	}
+	handled := false
+	_ = VpnProto.ForEachBundledSubFrame(vpnPacket, func(sub VpnProto.Packet) bool {
+		if sub.PacketType == Enums.PACKET_SESSION_CAPS {
+			if len(sub.Payload) >= 1 && record != nil {
+				record.enablePeerCaps(sub.Payload[0] & s.sessionCapsFor(record.v2))
+			}
+			handled = true
+			return true
+		}
+		if s.rejectProtocolMismatchedSyn(sub.PacketType) {
+			return true
+		}
+		if sub.StreamID == 0 && sub.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS {
+			if s.handlePackedControlBlocksRequestWithRecord(sub, record, sessionRecord) {
+				handled = true
+			}
+			return true
+		}
+		handledSub, stream := s.preprocessInboundPacketWithRecord(sub, record)
+		if handledSub {
+			handled = true
+			return true
+		}
+		if sub.PacketType == Enums.PACKET_PACKED_CONTROL_BLOCKS {
+			if s.handlePackedControlBlocksRequestWithRecord(sub, record, sessionRecord) {
+				handled = true
+			}
+			return true
+		}
+		if s.dispatchPostSessionPacketWithStream(sub, record, stream, sessionRecord) {
+			handled = true
+		}
 		return true
-	}
-
-	return false
+	})
+	return handled
 }
 
 func (s *Server) handlePackedControlBlocksRequest(vpnPacket VpnProto.Packet, sessionRecord *sessionRuntimeView) bool {
+	return s.handlePackedControlBlocksRequestWithRecord(vpnPacket, nil, sessionRecord)
+}
+
+func (s *Server) handlePackedControlBlocksRequestWithRecord(vpnPacket VpnProto.Packet, record *sessionRecord, sessionRecord *sessionRuntimeView) bool {
 	if sessionRecord == nil || len(vpnPacket.Payload) < VpnProto.PackedControlBlockSize {
 		return false
+	}
+
+	if record == nil {
+		record, _ = s.sessions.Get(vpnPacket.SessionID)
 	}
 
 	handled := false
@@ -323,12 +448,13 @@ func (s *Server) handlePackedControlBlocksRequest(vpnPacket VpnProto.Packet, ses
 			TotalFragments: totalFragments,
 		}
 
-		if s.preprocessInboundPacket(block) {
+		handledBlock, stream := s.preprocessInboundPacketWithRecord(block, record)
+		if handledBlock {
 			handled = true
 			return true
 		}
 
-		if s.dispatchPostSessionPacket(block, sessionRecord) {
+		if s.dispatchPostSessionPacketWithStream(block, record, stream, sessionRecord) {
 			handled = true
 		}
 
@@ -901,14 +1027,24 @@ func (s *Server) handleSOCKS5SynRequest(vpnPacket VpnProto.Packet, sessionRecord
 }
 
 func (s *Server) handleStreamDataRequest(vpnPacket VpnProto.Packet) bool {
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return true
+	return s.handleStreamDataRequestWithStream(vpnPacket, nil, nil)
+}
+
+func (s *Server) handleStreamDataRequestWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return true
+		}
 	}
 
-	stream, exists := record.getStream(vpnPacket.StreamID)
-	if !exists || stream == nil {
-		return true
+	if stream == nil {
+		var exists bool
+		stream, exists = record.getStream(vpnPacket.StreamID)
+		if !exists || stream == nil {
+			return true
+		}
 	}
 
 	if stream.ARQ == nil {
@@ -926,13 +1062,26 @@ func (s *Server) handleStreamDataRequest(vpnPacket VpnProto.Packet) bool {
 }
 
 func (s *Server) handleStreamDataNackRequest(vpnPacket VpnProto.Packet) bool {
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return true
+	return s.handleStreamDataNackRequestWithStream(vpnPacket, nil, nil)
+}
+
+func (s *Server) handleStreamDataNackRequestWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return true
+		}
 	}
 
-	stream, exists := record.getStream(vpnPacket.StreamID)
-	if !exists || stream == nil || stream.ARQ == nil {
+	if stream == nil {
+		var exists bool
+		stream, exists = record.getStream(vpnPacket.StreamID)
+		if !exists || stream == nil {
+			return true
+		}
+	}
+	if stream.ARQ == nil {
 		return true
 	}
 
@@ -941,18 +1090,28 @@ func (s *Server) handleStreamDataNackRequest(vpnPacket VpnProto.Packet) bool {
 }
 
 func (s *Server) handleStreamCloseReadRequest(vpnPacket VpnProto.Packet) bool {
+	return s.handleStreamCloseReadRequestWithStream(vpnPacket, nil, nil)
+}
+
+func (s *Server) handleStreamCloseReadRequestWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
 	if !vpnPacket.HasStreamID || vpnPacket.StreamID == 0 {
 		return false
 	}
 
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return true
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return true
+		}
 	}
 
-	stream, exists := record.getStream(vpnPacket.StreamID)
-	if !exists || stream == nil {
-		return true
+	if stream == nil {
+		var exists bool
+		stream, exists = record.getStream(vpnPacket.StreamID)
+		if !exists || stream == nil {
+			return true
+		}
 	}
 
 	s.clearDeferredPacketsForStream(vpnPacket.SessionID, vpnPacket.StreamID)
@@ -961,18 +1120,28 @@ func (s *Server) handleStreamCloseReadRequest(vpnPacket VpnProto.Packet) bool {
 }
 
 func (s *Server) handleStreamCloseWriteRequest(vpnPacket VpnProto.Packet) bool {
+	return s.handleStreamCloseWriteRequestWithStream(vpnPacket, nil, nil)
+}
+
+func (s *Server) handleStreamCloseWriteRequestWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
 	if !vpnPacket.HasStreamID || vpnPacket.StreamID == 0 {
 		return false
 	}
 
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return true
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return true
+		}
 	}
 
-	stream, exists := record.getStream(vpnPacket.StreamID)
-	if !exists || stream == nil {
-		return true
+	if stream == nil {
+		var exists bool
+		stream, exists = record.getStream(vpnPacket.StreamID)
+		if !exists || stream == nil {
+			return true
+		}
 	}
 
 	s.clearDeferredPacketsForStream(vpnPacket.SessionID, vpnPacket.StreamID)
@@ -981,18 +1150,27 @@ func (s *Server) handleStreamCloseWriteRequest(vpnPacket VpnProto.Packet) bool {
 }
 
 func (s *Server) handleStreamRSTRequest(vpnPacket VpnProto.Packet) bool {
+	return s.handleStreamRSTRequestWithStream(vpnPacket, nil, nil)
+}
+
+func (s *Server) handleStreamRSTRequestWithStream(vpnPacket VpnProto.Packet, record *sessionRecord, stream *Stream_server) bool {
 	if !vpnPacket.HasStreamID || vpnPacket.StreamID == 0 {
 		return false
 	}
 
-	record, ok := s.sessions.Get(vpnPacket.SessionID)
-	if !ok {
-		return true
+	if record == nil {
+		var ok bool
+		record, ok = s.sessions.Get(vpnPacket.SessionID)
+		if !ok {
+			return true
+		}
 	}
 
 	now := time.Now()
-	stream, ok := record.getStream(vpnPacket.StreamID)
-	if ok && stream != nil {
+	if stream == nil {
+		stream, _ = record.getStream(vpnPacket.StreamID)
+	}
+	if stream != nil {
 		record.enqueueOrphanReset(Enums.PACKET_STREAM_RST_ACK, vpnPacket.StreamID, vpnPacket.SequenceNum)
 
 		if stream.ARQ != nil && stream.ARQ.IsClosed() {

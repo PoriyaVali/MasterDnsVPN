@@ -399,3 +399,49 @@ func TestRankedPersistence_MinWriteInterval(t *testing.T) {
 		}
 	})
 }
+
+func TestRankedPersistence_DirtyPublishedFastPath(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var writeCount atomic.Int32
+		w := newRankedPersistenceWriter(RankedPersistenceConfig{
+			Enabled:       true,
+			ResolversPath: "dummy.txt",
+			MaxRanked:     10,
+			CoalesceDelay: 50 * time.Millisecond,
+			MaxDirtyWait:  200 * time.Millisecond,
+		}, nil, func(int) []config.ResolverAddress {
+			return []config.ResolverAddress{{IP: "1.1.1.1", Port: 53}}
+		}, func(string, []config.ResolverAddress) error {
+			writeCount.Add(1)
+			return nil
+		})
+		defer w.Close()
+
+		w.NotifyDirty()
+		if !w.dirtyPublished.Load() {
+			t.Fatal("expected dirtyPublished=true after NotifyDirty")
+		}
+		w.mu.Lock()
+		seq := w.dirtySeq
+		w.mu.Unlock()
+		for range 100 {
+			w.NotifyDirty()
+		}
+		w.mu.Lock()
+		gotSeq := w.dirtySeq
+		w.mu.Unlock()
+		if gotSeq != seq {
+			t.Fatalf("expected burst NotifyDirty calls to skip lock/bump, seq=%d want=%d", gotSeq, seq)
+		}
+		if err := w.Flush(context.Background()); err != nil {
+			t.Fatalf("Flush failed: %v", err)
+		}
+		if writeCount.Load() != 1 {
+			t.Fatalf("expected 1 write after Flush, got %d", writeCount.Load())
+		}
+		if w.dirtyPublished.Load() {
+			t.Fatal("expected dirtyPublished=false after successful Flush")
+		}
+	})
+}
+

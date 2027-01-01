@@ -13,6 +13,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -43,13 +44,14 @@ type Client struct {
 	resolverPool *ResolverPool
 	bgLimiter    *BackgroundQueryLimiter
 
-	successMTUChecks  bool
-	udpBufferPool     sync.Pool
-	resolverConnsMu   sync.Mutex
-	resolverConns     map[string]chan pooledUDPConn
-	resolverAddrMu    sync.RWMutex
-	resolverAddrCache map[string]*net.UDPAddr
-	nowFn             func() time.Time
+	successMTUChecks      bool
+	udpBufferPool         sync.Pool
+	resolverConnsMu       sync.Mutex
+	resolverConns         map[string]chan pooledUDPConn
+	resolverAddrMu        sync.RWMutex
+	resolverAddrCache     map[string]*net.UDPAddr
+	resolverAddrPortCache map[string]netip.AddrPort
+	nowFn                 func() time.Time
 
 	// MTU States
 	syncedUploadMTU                       int
@@ -118,7 +120,6 @@ type Client struct {
 	asyncCancel          context.CancelFunc
 	tunnelConns          []*net.UDPConn
 	plannerQueue         chan plannerTask
-	encodedTXChannel     chan writerTask
 	rxChannel            chan asyncReadPacket
 	tunnelRX_TX_Workers  int
 	tunnelProcessWorkers int
@@ -141,7 +142,6 @@ type Client struct {
 	// Signals to wake up dispatcher and downstream stages.
 	dispatchSignal          chan struct{}
 	plannerQueueSpaceSignal chan struct{}
-	writerQueueSpaceSignal  chan struct{}
 
 	// Autonomous Ping Manager
 	pingManager *PingManager
@@ -258,20 +258,39 @@ type plannerTask struct {
 	// pull: a poll from pull.go, queued here directly rather than through
 	// a stream, so it carries no item.
 	pull bool
+	// longPoll: held by the server until data is ready or timeout, so RTT is
+	// excluded from queryTracker and Balancer latency stats.
+	longPoll bool
+}
+
+func (c *Client) hasServerCap(cap uint8) bool {
+	return c != nil && uint8(c.serverCaps.Load())&cap != 0
+}
+
+func (c *Client) usingCompactV2() bool {
+	return c != nil && c.sessionKeys.Load() != nil && c.hasServerCap(VpnProto.SessionCapCompactV2)
+}
+
+func (c *Client) negotiatedWave5Caps() uint8 {
+	if c == nil {
+		return 0
+	}
+	mask := VpnProto.SessionCapSACK | VpnProto.SessionCapBundling | VpnProto.SessionCapLongPoll
+	if c.sessionKeys.Load() != nil {
+		mask |= VpnProto.SessionCapCompactV2
+	}
+	return uint8(c.serverCaps.Load()) & mask
+}
+
+// NotePulledData implements handlers.ClientContext for bundled sub-frames.
+func (c *Client) NotePulledData(packetType uint8) {
+	c.notePulledData(packetType, time.Now())
 }
 
 type encodedOutboundDatagram struct {
-	addr      *net.UDPAddr
+	addr      netip.AddrPort
 	serverKey string
 	packet    []byte
-}
-
-type writerTask struct {
-	wasPacked bool
-	item      *clientStreamTXPacket
-	selected  *Stream_client
-	frames    []encodedOutboundDatagram
-	pull      bool
 }
 
 // Bootstrap initializes a new Client by loading configuration, setting up logging,
@@ -389,6 +408,7 @@ func New(cfg config.ClientConfig, log *logger.Logger, codec *security.Codec) *Cl
 		},
 		resolverConns:                         make(map[string]chan pooledUDPConn),
 		resolverAddrCache:                     make(map[string]*net.UDPAddr),
+		resolverAddrPortCache:                 make(map[string]netip.AddrPort),
 		mtuTestRetries:                        cfg.MTUTestRetries,
 		mtuTestTimeout:                        time.Duration(cfg.MTUTestTimeout * float64(time.Second)),
 		mtuSaveToFile:                         cfg.SaveMTUServersToFile,
@@ -406,14 +426,12 @@ func New(cfg config.ClientConfig, log *logger.Logger, codec *security.Codec) *Cl
 		tunnelProcessWorkers:    cfg.TunnelProcessWorkers,
 		tunnelPacketTimeout:     time.Duration(cfg.TunnelPacketTimeoutSec * float64(time.Second)),
 		plannerQueue:            make(chan plannerTask, max(24, cfg.RX_TX_Workers*24)),
-		encodedTXChannel:        make(chan writerTask, max(24, cfg.RX_TX_Workers*24)),
 		rxChannel:               make(chan asyncReadPacket, cfg.EffectiveRXChannelSize()),
 		active_streams:          make(map[uint16]*Stream_client),
 		recentlyClosedStreams:   make(map[uint16]time.Time),
 		recentlyClosedHeap:      make(recentlyClosedHeap, 0, 128),
 		dispatchSignal:          make(chan struct{}, 1),
 		plannerQueueSpaceSignal: make(chan struct{}, 1),
-		writerQueueSpaceSignal:  make(chan struct{}, 1),
 
 		bypass:      bypass,
 		bypassCIDRs: bypassCIDRs,
@@ -441,6 +459,7 @@ func New(cfg config.ClientConfig, log *logger.Logger, codec *security.Codec) *Cl
 		socksRateLimit:         newSocksRateLimiter(),
 		queries:                newQueryTracker(),
 	}
+	c.balancer.SetCongestionTracker(c.queries)
 
 	if c.streamResolverFailoverResendThreshold < 1 {
 		c.streamResolverFailoverResendThreshold = 1

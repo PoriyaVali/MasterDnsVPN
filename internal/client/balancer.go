@@ -13,6 +13,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -66,7 +67,7 @@ type balancerStreamRouteState struct {
 }
 
 type balancerResolverSampleKey struct {
-	resolverAddr string
+	resolverAddr netip.AddrPort
 	localAddr    string
 	dnsID        uint16
 }
@@ -77,6 +78,7 @@ type balancerResolverSample struct {
 	timedOut   bool
 	timedOutAt time.Time
 	evictAfter time.Time
+	longPoll   bool
 }
 
 type balancerTimeoutObservation struct {
@@ -115,10 +117,12 @@ type Balancer struct {
 	streamFailoverThreshold int
 	streamFailoverCooldown  time.Duration
 
-	autoDisableEnabled       bool
-	autoDisableTimeoutWindow time.Duration
-	onResolverDisabled       func(*Connection, string)
-	confirmResolverDown      func(*Connection, time.Duration) bool
+	autoDisableEnabled           bool
+	autoDisableTimeoutWindow     time.Duration
+	autoDisableTimeoutWindowNano atomic.Int64
+	congestion                   atomic.Pointer[queryTracker]
+	onResolverDisabled           func(*Connection, string)
+	confirmResolverDown          func(*Connection, time.Duration) bool
 }
 
 type connectionStats struct {
@@ -227,6 +231,7 @@ func (b *Balancer) SetAutoDisableConfig(enabled bool, window time.Duration) {
 	b.mu.Lock()
 	b.autoDisableEnabled = enabled
 	b.autoDisableTimeoutWindow = window
+	b.autoDisableTimeoutWindowNano.Store(window.Nanoseconds())
 	b.mu.Unlock()
 }
 
@@ -551,6 +556,31 @@ func (b *Balancer) TotalPacketsSent() uint64 {
 	return b.totalPacketsSent.Load()
 }
 
+// RecentActiveLossRatio returns the aggregate loss ratio and sample count across
+// currently active resolvers without taking any locks.
+func (b *Balancer) RecentActiveLossRatio() (float64, uint64) {
+	if b == nil || b.pool == nil {
+		return 0, 0
+	}
+	snap := b.pool.activeSnapshot()
+	var totalSent, totalLost uint64
+	for i := range snap.entries {
+		stats := snap.entries[i].stats
+		if stats == nil {
+			continue
+		}
+		totalSent += stats.sent.Load()
+		totalLost += stats.lost.Load()
+	}
+	if totalSent == 0 {
+		return 0, 0
+	}
+	if totalLost > totalSent {
+		totalLost = totalSent
+	}
+	return float64(totalLost) / float64(totalSent), totalSent
+}
+
 func (b *Balancer) ReportSuccess(serverKey string, rtt time.Duration) {
 	stats := b.statsForKey(serverKey)
 	if stats == nil {
@@ -782,13 +812,41 @@ func (b *Balancer) TrackResolverSend(
 	sentAt time.Time,
 	tunnelPacketTimeout time.Duration,
 ) {
-	if b == nil || len(packet) < 2 || resolverAddr == "" || serverKey == "" {
+	if resolverAddr == "" {
+		return
+	}
+	ap, err := netip.ParseAddrPort(resolverAddr)
+	if err != nil {
+		return
+	}
+	b.TrackResolverSendAddrPort(packet, ap, localAddr, serverKey, sentAt, tunnelPacketTimeout)
+}
+
+func (b *Balancer) TrackResolverSendAddrPort(
+	packet []byte,
+	resolverAddr netip.AddrPort,
+	localAddr string,
+	serverKey string,
+	sentAt time.Time,
+	tunnelPacketTimeout time.Duration,
+) {
+	b.TrackResolverSendAddrPortWithOptions(packet, resolverAddr, localAddr, serverKey, sentAt, tunnelPacketTimeout, false)
+}
+
+func (b *Balancer) TrackResolverSendAddrPortWithOptions(
+	packet []byte,
+	resolverAddr netip.AddrPort,
+	localAddr string,
+	serverKey string,
+	sentAt time.Time,
+	tunnelPacketTimeout time.Duration,
+	longPoll bool,
+) {
+	if b == nil || len(packet) < 2 || !resolverAddr.IsValid() || serverKey == "" {
 		return
 	}
 
-	b.mu.RLock()
-	window := b.autoDisableTimeoutWindow
-	b.mu.RUnlock()
+	window := time.Duration(b.autoDisableTimeoutWindowNano.Load())
 	activeCount := 0
 	if b.pool != nil {
 		activeCount = b.pool.ActiveCount()
@@ -796,7 +854,7 @@ func (b *Balancer) TrackResolverSend(
 	checkInterval := autoDisableCheckIntervalForActiveCount(activeCount, window)
 
 	key := balancerResolverSampleKey{
-		resolverAddr: resolverAddr,
+		resolverAddr: normalizeAddrPort(resolverAddr),
 		localAddr:    localAddr,
 		dnsID:        binary.BigEndian.Uint16(packet[:2]),
 	}
@@ -820,6 +878,7 @@ func (b *Balancer) TrackResolverSend(
 	shard.pending[key] = balancerResolverSample{
 		serverKey: serverKey,
 		sentAt:    sentAt,
+		longPoll:  longPoll,
 	}
 	firstPending := false
 	if !exists {
@@ -848,16 +907,28 @@ func (b *Balancer) TrackResolverSuccess(
 	receivedAt time.Time,
 	rtt time.Duration,
 ) {
-	if b == nil || len(packet) < 2 || addr == nil {
+	if addr == nil {
+		return
+	}
+	b.TrackResolverSuccessAddrPort(packet, queryResolverEndpoint(addr), localAddr, receivedAt, rtt)
+}
+
+func (b *Balancer) TrackResolverSuccessAddrPort(
+	packet []byte,
+	addr netip.AddrPort,
+	localAddr string,
+	receivedAt time.Time,
+	rtt time.Duration,
+) {
+	if b == nil || len(packet) < 2 || !addr.IsValid() {
 		return
 	}
 
-	b.mu.RLock()
-	window := b.autoDisableTimeoutWindow
-	b.mu.RUnlock()
+	window := time.Duration(b.autoDisableTimeoutWindowNano.Load())
+	norm := normalizeAddrPort(addr)
 
 	key := balancerResolverSampleKey{
-		resolverAddr: addr.String(),
+		resolverAddr: norm,
 		localAddr:    localAddr,
 		dnsID:        binary.BigEndian.Uint16(packet[:2]),
 	}
@@ -875,10 +946,14 @@ func (b *Balancer) TrackResolverSuccess(
 		return
 	}
 	if stats := b.statsForKey(sample.serverKey); stats != nil && stats.silence.noteAnswer() && b.log != nil {
-		b.log.Infof("<green>Resolver answering again: <cyan>%s</cyan></green>", addr.String())
+		b.log.Infof("<green>Resolver answering again: <cyan>%s</cyan></green>", norm.String())
 	}
 	if sample.timedOut && !sample.timedOutAt.IsZero() {
 		b.RetractTimeout(sample.serverKey, receivedAt, window)
+	}
+	if sample.longPoll {
+		b.ReportSuccess(sample.serverKey, 0)
+		return
 	}
 	if !sample.sentAt.IsZero() && !receivedAt.Before(sample.sentAt) {
 		rtt = receivedAt.Sub(sample.sentAt)
@@ -894,16 +969,26 @@ func (b *Balancer) TrackResolverFailure(
 	localAddr string,
 	failedAt time.Time,
 ) {
-	if b == nil || len(packet) < 2 || addr == nil {
+	if addr == nil {
+		return
+	}
+	b.TrackResolverFailureAddrPort(packet, queryResolverEndpoint(addr), localAddr, failedAt)
+}
+
+func (b *Balancer) TrackResolverFailureAddrPort(
+	packet []byte,
+	addr netip.AddrPort,
+	localAddr string,
+	failedAt time.Time,
+) {
+	if b == nil || len(packet) < 2 || !addr.IsValid() {
 		return
 	}
 
-	b.mu.RLock()
-	window := b.autoDisableTimeoutWindow
-	b.mu.RUnlock()
+	window := time.Duration(b.autoDisableTimeoutWindowNano.Load())
 
 	key := balancerResolverSampleKey{
-		resolverAddr: addr.String(),
+		resolverAddr: normalizeAddrPort(addr),
 		localAddr:    localAddr,
 		dnsID:        binary.BigEndian.Uint16(packet[:2]),
 	}
@@ -931,9 +1016,7 @@ func (b *Balancer) CollectExpiredResolverTimeouts(
 		return
 	}
 
-	b.mu.RLock()
-	window := b.autoDisableTimeoutWindow
-	b.mu.RUnlock()
+	window := time.Duration(b.autoDisableTimeoutWindowNano.Load())
 	activeCount := 0
 	if b.pool != nil {
 		activeCount = b.pool.ActiveCount()
@@ -1119,7 +1202,71 @@ func (b *Balancer) NoteStreamProgress(streamID uint16) {
 	}
 }
 
+// SetCongestionTracker wires the per-resolver CWND and RTT tracker into target
+// selection without taking locks on the hot path.
+func (b *Balancer) SetCongestionTracker(q *queryTracker) {
+	if b == nil {
+		return
+	}
+	b.congestion.Store(q)
+}
+
+// AggregateActiveCWND summarizes the congestion window sum across active
+// non-silent resolvers and reports whether any counted resolver shows genuine
+// Vegas bufferbloat congestion.
+func (b *Balancer) AggregateActiveCWND(now time.Time) (cwndSum int, activeAnswering int, anyCongested bool) {
+	if b == nil || b.pool == nil {
+		return 0, 0, false
+	}
+	snap := b.pool.activeSnapshot()
+	if len(snap.entries) == 0 {
+		return 0, 0, false
+	}
+	qt := b.congestion.Load()
+	countSilent := true
+	for i := range snap.entries {
+		if !snap.entries[i].stats.silentAt(now, snap.entries[i].conn.MTUResolveTime) {
+			countSilent = false
+			break
+		}
+	}
+	for i := range snap.entries {
+		entry := snap.entries[i]
+		if !countSilent && entry.stats.silentAt(now, entry.conn.MTUResolveTime) {
+			continue
+		}
+		activeAnswering++
+		cwnd := resolverCWNDInitMilli / 1000
+		if qt != nil && entry.addrPort.IsValid() {
+			if ps := qt.lookupPathState(entry.addrPort); ps != nil {
+				cwnd = ps.cwndPkts()
+				if ps.congested.Load() {
+					anyCongested = true
+				}
+			}
+		}
+		cwndSum += cwnd
+	}
+	if activeAnswering == 0 {
+		return 0, 0, false
+	}
+	return cwndSum, activeAnswering, anyCongested
+}
+
 func (b *Balancer) SelectTargets(packetType uint8, streamID uint16, requiredCount int) ([]Connection, error) {
+	return b.SelectTargetsForPayloadInto(nil, packetType, streamID, requiredCount, 0)
+}
+
+// SelectTargetsInto selects target connections into dst (when large enough)
+// using the immutable active resolver snapshot without per-packet pool locks
+// or statsForKey map lookups.
+func (b *Balancer) SelectTargetsInto(dst []Connection, packetType uint8, streamID uint16, requiredCount int) ([]Connection, error) {
+	return b.SelectTargetsForPayloadInto(dst, packetType, streamID, requiredCount, 0)
+}
+
+// SelectTargetsForPayloadInto selects target connections, preferring resolvers
+// whose UploadMTUBytes can carry minUploadBytes when the active pool is heterogeneous.
+func (b *Balancer) SelectTargetsForPayloadInto(dst []Connection, packetType uint8, streamID uint16, requiredCount int, minUploadBytes int) ([]Connection, error) {
 	if b == nil || b.pool == nil {
 		return nil, ErrNoValidConnections
 	}
@@ -1127,12 +1274,174 @@ func (b *Balancer) SelectTargets(packetType uint8, streamID uint16, requiredCoun
 	defer b.strategyMu.RUnlock()
 	// Silent resolvers get no copies while another answers, only a probe
 	// copy each silentProbeEvery (balancer_silent.go).
-	active, probes := b.answeringResolvers(b.pool.ActiveResolvers(), time.Now())
-	selected, err := b.selectTargetsLocked(active, packetType, streamID, requiredCount)
+	snap := b.pool.activeSnapshot()
+	active, probes := b.routingEntries(snap.entries, time.Now(), true)
+	if minUploadBytes > 0 && len(active) > 1 {
+		hasSmaller := false
+		for i := range active {
+			if u := active[i].conn.UploadMTUBytes; u > 0 && u < minUploadBytes {
+				hasSmaller = true
+				break
+			}
+		}
+		if hasSmaller {
+			var fitScratch [16]activeResolverEntry
+			fit := fitScratch[:0]
+			if len(active) > len(fitScratch) {
+				fit = make([]activeResolverEntry, 0, len(active))
+			}
+			for i := range active {
+				if u := active[i].conn.UploadMTUBytes; u == 0 || u >= minUploadBytes {
+					fit = append(fit, active[i])
+				}
+			}
+			if len(fit) > 0 {
+				active = fit
+			}
+			if len(probes) > 0 {
+				var fitProbes []Connection
+				for i := range probes {
+					if u := probes[i].UploadMTUBytes; u == 0 || u >= minUploadBytes {
+						fitProbes = append(fitProbes, probes[i])
+					}
+				}
+				probes = fitProbes
+			}
+		}
+	}
+	selected, err := b.selectTargetsFromEntriesInto(dst, active, packetType, streamID, requiredCount)
 	if err == nil && len(probes) > 0 {
 		selected = append(selected, probes...)
 	}
 	return selected, err
+}
+
+func (b *Balancer) selectTargetsFromEntriesInto(dst []Connection, active []activeResolverEntry, packetType uint8, streamID uint16, requiredCount int) ([]Connection, error) {
+	requiredCount = normalizeRequiredCount(len(active), requiredCount, 1)
+	if requiredCount <= 0 {
+		return nil, ErrNoValidConnections
+	}
+
+	if requiredCount == 1 || streamID == 0 || !isBalancerStreamDataLike(packetType) {
+		selected := b.selectFromEntriesInto(dst, active, requiredCount)
+		if len(selected) == 0 {
+			return nil, ErrNoValidConnections
+		}
+		return selected, nil
+	}
+
+	b.mu.RLock()
+	state := b.streamRoutes[streamID]
+	b.mu.RUnlock()
+	if state == nil {
+		selected := b.selectFromEntriesInto(dst, active, requiredCount)
+		if len(selected) == 0 {
+			return nil, ErrNoValidConnections
+		}
+		return selected, nil
+	}
+
+	var preferred Connection
+	var ok bool
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	if packetType == Enums.PACKET_STREAM_RESEND {
+		state.ResendStreak++
+		if current, valid := validPreferredEntry(active, state); valid {
+			if state.ResendStreak < b.streamFailoverThreshold || (time.Since(state.LastFailoverAt) < b.streamFailoverCooldown) {
+				preferred, ok = current, true
+			} else {
+				var altScratch [16]Connection
+				altConns := fillConnectionsFromEntries(altScratch[:0], active)
+				if replacement, found := b.selectAlternateConnectionLocked(altConns, current.Key); found {
+					state.PreferredResolverKey = replacement.Key
+					state.ResendStreak = 0
+					state.LastFailoverAt = time.Now()
+					preferred, ok = replacement, true
+				} else {
+					preferred, ok = current, true
+				}
+			}
+		}
+	}
+	if !ok {
+		if current, valid := validPreferredEntry(active, state); valid {
+			preferred, ok = current, true
+		} else {
+			var altScratch [16]Connection
+			altConns := fillConnectionsFromEntries(altScratch[:0], active)
+			var replacement Connection
+			if state.PreferredResolverKey == "" {
+				replacement, ok = b.selectInitialPreferredConnectionLocked(altConns)
+			} else {
+				replacement, ok = b.selectAlternateConnectionLocked(altConns, state.PreferredResolverKey)
+			}
+			if ok {
+				state.PreferredResolverKey = replacement.Key
+				state.ResendStreak = 0
+				preferred = replacement
+			}
+		}
+	}
+	if !ok {
+		selected := b.selectFromEntriesInto(dst, active, requiredCount)
+		if len(selected) == 0 {
+			return nil, ErrNoValidConnections
+		}
+		return selected, nil
+	}
+
+	selected := dst[:0]
+	if cap(selected) < requiredCount {
+		selected = make([]Connection, 0, requiredCount)
+	}
+	selected = append(selected, preferred)
+	if remaining := requiredCount - 1; remaining > 0 {
+		excludeEndpoint := preferred.EndpointKey()
+		var candScratch [16]activeResolverEntry
+		candidates := candScratch[:0]
+		if len(active) > len(candScratch) {
+			candidates = make([]activeResolverEntry, 0, len(active))
+		}
+		for i := range active {
+			if active[i].conn.Key == preferred.Key {
+				continue
+			}
+			if excludeEndpoint != "" && active[i].conn.EndpointKey() == excludeEndpoint {
+				continue
+			}
+			candidates = append(candidates, active[i])
+		}
+		if len(candidates) > 0 {
+			selected = b.appendFromEntries(selected, candidates, remaining)
+		}
+	}
+	return selected, nil
+}
+
+func fillConnectionsFromEntries(dst []Connection, entries []activeResolverEntry) []Connection {
+	if cap(dst) < len(entries) {
+		dst = make([]Connection, len(entries))
+	} else {
+		dst = dst[:len(entries)]
+	}
+	for i := range entries {
+		dst[i] = entries[i].conn
+	}
+	return dst
+}
+
+func validPreferredEntry(active []activeResolverEntry, state *balancerStreamRouteState) (Connection, bool) {
+	if state == nil || state.PreferredResolverKey == "" {
+		return Connection{}, false
+	}
+	for i := range active {
+		if active[i].conn.Key == state.PreferredResolverKey && active[i].conn.IsValid {
+			return active[i].conn, true
+		}
+	}
+	return Connection{}, false
 }
 
 func (b *Balancer) selectTargetsLocked(active []Connection, packetType uint8, streamID uint16, requiredCount int) ([]Connection, error) {
@@ -1327,12 +1636,8 @@ func (b *Balancer) selectInitialPreferredConnectionLocked(active []Connection) (
 			}
 			return b.pickFromPoolLocked(pool, pick)
 		}
-		scorer, hasSignal := b.strategyScorerLocked(active)
-		if scorer == nil {
-			return b.selectTargetByStrategyLocked(active)
-		}
-
-		if !hasSignal {
+		kind, hasSignal := b.strategyScoreKindLocked(active)
+		if kind == scoreKindNone || !hasSignal {
 			return b.selectTargetByStrategyLocked(active)
 		}
 
@@ -1341,7 +1646,7 @@ func (b *Balancer) selectInitialPreferredConnectionLocked(active []Connection) (
 			topN = len(active)
 		}
 
-		pool := b.selectLowestScoreLocked(active, topN, scorer)
+		pool := b.selectLowestScoreKindLocked(active, topN, kind)
 		if len(pool) == 0 {
 			return b.selectTargetByStrategyLocked(active)
 		}
@@ -1686,8 +1991,12 @@ func (b *Balancer) pendingShardForKey(key balancerResolverSampleKey) *balancerPe
 
 func pendingShardIndex(key balancerResolverSampleKey) int {
 	hash := uint32(key.dnsID)
-	for i := 0; i < len(key.resolverAddr); i++ {
-		hash = hash*33 + uint32(key.resolverAddr[i])
+	if key.resolverAddr.IsValid() {
+		addr := key.resolverAddr.Addr().As16()
+		for i := range addr {
+			hash = hash*33 + uint32(addr[i])
+		}
+		hash = hash*33 + uint32(key.resolverAddr.Port())
 	}
 	for i := 0; i < len(key.localAddr); i++ {
 		hash = hash*33 + uint32(key.localAddr[i])
@@ -1738,6 +2047,386 @@ func (b *Balancer) GetUniqueConnections(requiredCount int) []Connection {
 	return b.getUniqueConnectionsLocked(active, requiredCount)
 }
 
+type balancerScoreKind uint8
+
+const (
+	scoreKindNone balancerScoreKind = iota
+	scoreKindLoss
+	scoreKindLatency
+	scoreKindHybrid
+)
+
+func (b *Balancer) selectFromEntriesInto(dst []Connection, active []activeResolverEntry, requiredCount int) []Connection {
+	return b.appendFromEntries(dst[:0], active, requiredCount)
+}
+
+func (b *Balancer) appendFromEntries(dst []Connection, active []activeResolverEntry, requiredCount int) []Connection {
+	count := normalizeRequiredCount(len(active), requiredCount, 1)
+	if count <= 0 {
+		return dst
+	}
+	if cap(dst)-len(dst) < count {
+		grown := make([]Connection, len(dst), len(dst)+count)
+		copy(grown, dst)
+		dst = grown
+	}
+
+	switch b.strategy {
+	case BalancingCommonScore:
+		start := roundRobinStartIndex(b.rrCounter.Add(1)-1, len(active))
+		return appendRankedCommonEntries(dst, active, start, count)
+	case BalancingRandom:
+		if count == 1 {
+			idx := b.nextRandom() % uint64(len(active))
+			return append(dst, active[idx].conn)
+		}
+		var idxScratch [32]int
+		indices := idxScratch[:0]
+		if len(active) > len(idxScratch) {
+			indices = make([]int, 0, len(active))
+		}
+		for i := range active {
+			indices = append(indices, i)
+		}
+		for i := range indices {
+			j := i + int(b.nextRandom()%uint64(len(indices)-i))
+			indices[i], indices[j] = indices[j], indices[i]
+		}
+		return appendDistinctEntries(dst, active, indices, count)
+	case BalancingRoundRobinDefault, BalancingRoundRobin:
+		start := roundRobinStartIndex(b.rrCounter.Add(uint64(count))-uint64(count), len(active))
+		return appendDistinctEntriesRotated(dst, active, start, count)
+	case BalancingLeastLoss, BalancingLowestLatency, BalancingHybridScore:
+		kind := scoreKindForStrategy(b.strategy)
+		if !entriesHaveSignal(active, kind) {
+			start := roundRobinStartIndex(b.rrCounter.Add(uint64(count))-uint64(count), len(active))
+			return appendDistinctEntriesRotated(dst, active, start, count)
+		}
+		start := roundRobinStartIndex(b.rrCounter.Add(uint64(count))-uint64(count), len(active))
+		return appendRankedScoreKindEntries(dst, active, start, count, kind, b.congestion.Load())
+	default:
+		var connsScratch [16]Connection
+		conns := fillConnectionsFromEntries(connsScratch[:0], active)
+		return append(dst, b.getUniqueConnectionsLocked(conns, count)...)
+	}
+}
+
+func scoreKindForStrategy(strategy int) balancerScoreKind {
+	switch strategy {
+	case BalancingLeastLoss:
+		return scoreKindLoss
+	case BalancingLowestLatency:
+		return scoreKindLatency
+	case BalancingHybridScore:
+		return scoreKindHybrid
+	default:
+		return scoreKindNone
+	}
+}
+
+func entriesHaveSignal(active []activeResolverEntry, kind balancerScoreKind) bool {
+	switch kind {
+	case scoreKindLoss:
+		for i := range active {
+			if active[i].stats != nil && active[i].stats.sent.Load() > 0 {
+				return true
+			}
+		}
+	case scoreKindLatency:
+		for i := range active {
+			if active[i].stats != nil && active[i].stats.rttCount.Load() > 0 {
+				return true
+			}
+		}
+	case scoreKindHybrid:
+		for i := range active {
+			if active[i].stats != nil && (active[i].stats.sent.Load() > 0 || active[i].stats.rttCount.Load() > 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lossScoreForStats(stats *connectionStats) uint64 {
+	if stats == nil {
+		return 0
+	}
+	sent := stats.sent.Load()
+	lost := stats.lost.Load()
+	if sent == 0 || lost == 0 {
+		return 0
+	}
+	return (lost * 1000) / sent
+}
+
+func latencyScoreForStats(stats *connectionStats) uint64 {
+	if stats == nil {
+		return 999000
+	}
+	sum := stats.rttMicrosSum.Load()
+	count := stats.rttCount.Load()
+	if count == 0 {
+		return 999000
+	}
+	return sum / count
+}
+
+func scoreForStatsKind(stats *connectionStats, kind balancerScoreKind) uint64 {
+	switch kind {
+	case scoreKindLoss:
+		return lossScoreForStats(stats)
+	case scoreKindLatency:
+		return latencyScoreForStats(stats)
+	case scoreKindHybrid:
+		lossPenalty := lossScoreForStats(stats)
+		latencyMicros := latencyScoreForStats(stats)
+		latencyPenalty := uint64(200)
+		if latencyMicros != 999000 {
+			latencyPenalty = latencyMicros / 1000
+			if latencyPenalty > 1000 {
+				latencyPenalty = 1000
+			}
+		}
+		return lossPenalty*8 + latencyPenalty
+	default:
+		return 0
+	}
+}
+
+func endpointAlreadySeen(selected []Connection, ep EndpointKey) bool {
+	for i := range selected {
+		if selected[i].EndpointKey() == ep {
+			return true
+		}
+	}
+	return false
+}
+
+func appendDistinctEntries(dst []Connection, active []activeResolverEntry, indices []int, count int) []Connection {
+	base := len(dst)
+	if count <= 8 {
+		for _, idx := range indices {
+			conn := active[idx].conn
+			if endpointAlreadySeen(dst[base:], conn.EndpointKey()) {
+				continue
+			}
+			dst = append(dst, conn)
+			if len(dst)-base >= count {
+				break
+			}
+		}
+		return dst
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for _, idx := range indices {
+		conn := active[idx].conn
+		ep := conn.EndpointKey()
+		if _, exists := seen[ep]; exists {
+			continue
+		}
+		seen[ep] = struct{}{}
+		dst = append(dst, conn)
+		if len(dst)-base >= count {
+			break
+		}
+	}
+	return dst
+}
+
+func appendDistinctEntriesRotated(dst []Connection, active []activeResolverEntry, start, count int) []Connection {
+	base := len(dst)
+	n := len(active)
+	if count <= 8 {
+		for i := range n {
+			conn := active[(start+i)%n].conn
+			if endpointAlreadySeen(dst[base:], conn.EndpointKey()) {
+				continue
+			}
+			dst = append(dst, conn)
+			if len(dst)-base >= count {
+				break
+			}
+		}
+		return dst
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for i := range n {
+		conn := active[(start+i)%n].conn
+		ep := conn.EndpointKey()
+		if _, exists := seen[ep]; exists {
+			continue
+		}
+		seen[ep] = struct{}{}
+		dst = append(dst, conn)
+		if len(dst)-base >= count {
+			break
+		}
+	}
+	return dst
+}
+
+func appendRankedCommonEntries(dst []Connection, active []activeResolverEntry, start, count int) []Connection {
+	n := len(active)
+	if count == 1 {
+		best := start
+		bestScore := active[start].evaluateScore()
+		for i := 1; i < n; i++ {
+			idx := (start + i) % n
+			v := active[idx].evaluateScore()
+			if d := v - bestScore; d > 1e-9 {
+				best, bestScore = idx, v
+			}
+		}
+		return append(dst, active[best].conn)
+	}
+
+	type indexedRank struct {
+		index int
+		value float64
+	}
+	var scratch [32]indexedRank
+	ranks := scratch[:0]
+	if n > len(scratch) {
+		ranks = make([]indexedRank, 0, n)
+	}
+	for i := range n {
+		idx := (start + i) % n
+		ranks = append(ranks, indexedRank{idx, active[idx].evaluateScore()})
+	}
+	slices.SortStableFunc(ranks, func(a, b indexedRank) int {
+		if d := a.value - b.value; d >= -1e-9 && d <= 1e-9 {
+			return 0
+		}
+		return cmp.Compare(b.value, a.value)
+	})
+	base := len(dst)
+	if count <= 8 {
+		for _, r := range ranks {
+			conn := active[r.index].conn
+			if endpointAlreadySeen(dst[base:], conn.EndpointKey()) {
+				continue
+			}
+			dst = append(dst, conn)
+			if len(dst)-base >= count {
+				break
+			}
+		}
+		return dst
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for _, r := range ranks {
+		conn := active[r.index].conn
+		ep := conn.EndpointKey()
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		dst = append(dst, conn)
+		if len(dst)-base >= count {
+			break
+		}
+	}
+	return dst
+}
+
+func effectiveScoreForEntry(entry activeResolverEntry, kind balancerScoreKind, qt *queryTracker) uint64 {
+	base := scoreForStatsKind(entry.stats, kind)
+	if qt == nil || !entry.addrPort.IsValid() {
+		return base
+	}
+	ps := qt.lookupPathState(entry.addrPort)
+	if ps == nil {
+		return base
+	}
+	inFlight := int(ps.inFlight.Load())
+	cwnd := ps.cwndPkts()
+	switch kind {
+	case scoreKindLoss:
+		if ps.congested.Load() {
+			base += 30
+		}
+		if inFlight >= cwnd {
+			base += 15
+		}
+		if srttMs := ps.srttMicros.Load() / 1000; srttMs > 400 {
+			base += (srttMs - 400) / 40
+		}
+	case scoreKindHybrid:
+		if ps.congested.Load() {
+			base += 60
+		}
+		if inFlight >= cwnd {
+			base += 30
+		}
+	case scoreKindLatency:
+		if inFlight >= cwnd {
+			base += 20_000
+		}
+	}
+	return base
+}
+
+func appendRankedScoreKindEntries(dst []Connection, active []activeResolverEntry, start, count int, kind balancerScoreKind, qt *queryTracker) []Connection {
+	n := len(active)
+	if count == 1 {
+		best := start
+		bestScore := effectiveScoreForEntry(active[start], kind, qt)
+		for i := 1; i < n; i++ {
+			idx := (start + i) % n
+			if v := effectiveScoreForEntry(active[idx], kind, qt); v < bestScore {
+				best, bestScore = idx, v
+			}
+		}
+		return append(dst, active[best].conn)
+	}
+
+	type rank struct {
+		index int
+		value uint64
+	}
+	var scratch [32]rank
+	ranks := scratch[:0]
+	if n > len(scratch) {
+		ranks = make([]rank, 0, n)
+	}
+	for i := range n {
+		idx := (start + i) % n
+		ranks = append(ranks, rank{idx, effectiveScoreForEntry(active[idx], kind, qt)})
+	}
+	slices.SortStableFunc(ranks, func(a, b rank) int {
+		return cmp.Compare(a.value, b.value)
+	})
+	base := len(dst)
+	if count <= 8 {
+		for _, r := range ranks {
+			conn := active[r.index].conn
+			if endpointAlreadySeen(dst[base:], conn.EndpointKey()) {
+				continue
+			}
+			dst = append(dst, conn)
+			if len(dst)-base >= count {
+				break
+			}
+		}
+		return dst
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for _, r := range ranks {
+		conn := active[r.index].conn
+		ep := conn.EndpointKey()
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		dst = append(dst, conn)
+		if len(dst)-base >= count {
+			break
+		}
+	}
+	return dst
+}
+
 func (b *Balancer) getUniqueConnectionsLocked(active []Connection, requiredCount int) []Connection {
 	count := normalizeRequiredCount(len(active), requiredCount, 1)
 	if count <= 0 {
@@ -1782,16 +2471,12 @@ func (b *Balancer) getUniqueConnectionsLocked(active []Connection, requiredCount
 			}
 			return selected
 		}
-		scorer, hasSignal := b.strategyScorerLocked(active)
-		if scorer == nil {
+		kind, hasSignal := b.strategyScoreKindLocked(active)
+		if kind == scoreKindNone || !hasSignal {
 			return b.selectRoundRobinLocked(active, count)
 		}
 
-		if !hasSignal {
-			return b.selectRoundRobinLocked(active, count)
-		}
-
-		return b.selectLowestScoreLocked(active, count, scorer)
+		return b.selectLowestScoreKindLocked(active, count, kind)
 	}
 }
 
@@ -1823,16 +2508,12 @@ func (b *Balancer) getBestConnectionExcludingLocked(active []Connection, exclude
 			}
 			return b.pickFromPoolLocked(pool, pick)
 		}
-		scorer, hasSignal := b.strategyScorerLocked(active)
-		if scorer == nil {
+		kind, hasSignal := b.strategyScoreKindLocked(active)
+		if kind == scoreKindNone || !hasSignal {
 			return b.roundRobinBestConnectionExcludingLocked(active, excludeKey)
 		}
 
-		if !hasSignal {
-			return b.roundRobinBestConnectionExcludingLocked(active, excludeKey)
-		}
-
-		return b.bestScoredConnectionExcludingLocked(active, scorer, excludeKey)
+		return b.bestScoreKindConnectionExcludingLocked(active, kind, excludeKey)
 	}
 }
 
@@ -1842,6 +2523,18 @@ func filterDistinctEndpoints(conns []Connection, maxCount int) []Connection {
 	}
 	targetCount := min(maxCount, len(conns))
 	selected := make([]Connection, 0, targetCount)
+	if targetCount <= 8 {
+		for _, conn := range conns {
+			if endpointAlreadySeen(selected, conn.EndpointKey()) {
+				continue
+			}
+			selected = append(selected, conn)
+			if len(selected) >= targetCount {
+				break
+			}
+		}
+		return selected
+	}
 	seen := make(map[EndpointKey]struct{}, targetCount)
 	for _, conn := range conns {
 		ep := conn.EndpointKey()
@@ -1924,7 +2617,20 @@ func rankTargets[S uint64 | float64](active []Connection, start, count int, scor
 	// each physical endpoint may consume a copy.
 	slices.SortStableFunc(ranks, func(a, b rank) int { return compare(a.value, b.value) })
 	selected := make([]Connection, 0, count)
-	seen := make(map[EndpointKey]struct{})
+	if count <= 8 {
+		for _, r := range ranks {
+			conn := active[r.index]
+			if endpointAlreadySeen(selected, conn.EndpointKey()) {
+				continue
+			}
+			selected = append(selected, conn)
+			if len(selected) == count {
+				break
+			}
+		}
+		return selected
+	}
+	seen := make(map[EndpointKey]struct{}, count)
 	for _, r := range ranks {
 		conn := active[r.index]
 		ep := conn.EndpointKey()
@@ -1945,12 +2651,65 @@ func (b *Balancer) selectCommonScoreLocked(active []Connection, count int) []Con
 		return nil
 	}
 	start := roundRobinStartIndex(b.rrCounter.Add(1)-1, len(active))
-	return rankTargets(active, start, count, b.scoreForConnectionLocked, func(a, b float64) int {
-		if d := a - b; d >= -1e-9 && d <= 1e-9 {
+	if count == 1 {
+		best := start
+		bestScore := b.scoreForConnectionLocked(active[start])
+		for i := 1; i < len(active); i++ {
+			idx := (start + i) % len(active)
+			v := b.scoreForConnectionLocked(active[idx])
+			if d := v - bestScore; d > 1e-9 {
+				best, bestScore = idx, v
+			}
+		}
+		return []Connection{active[best]}
+	}
+	type rank struct {
+		index int
+		value float64
+	}
+	var scratch [32]rank
+	ranks := scratch[:0]
+	if len(active) > len(scratch) {
+		ranks = make([]rank, 0, len(active))
+	}
+	for i := range active {
+		idx := (start + i) % len(active)
+		ranks = append(ranks, rank{idx, b.scoreForConnectionLocked(active[idx])})
+	}
+	slices.SortStableFunc(ranks, func(a, b rank) int {
+		if d := a.value - b.value; d >= -1e-9 && d <= 1e-9 {
 			return 0
 		}
-		return cmp.Compare(b, a)
+		return cmp.Compare(b.value, a.value)
 	})
+	selected := make([]Connection, 0, count)
+	if count <= 8 {
+		for _, r := range ranks {
+			conn := active[r.index]
+			if endpointAlreadySeen(selected, conn.EndpointKey()) {
+				continue
+			}
+			selected = append(selected, conn)
+			if len(selected) == count {
+				break
+			}
+		}
+		return selected
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for _, r := range ranks {
+		conn := active[r.index]
+		ep := conn.EndpointKey()
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		selected = append(selected, conn)
+		if len(selected) == count {
+			break
+		}
+	}
+	return selected
 }
 
 func (b *Balancer) selectRoundRobinLocked(active []Connection, count int) []Connection {
@@ -2000,6 +2759,73 @@ func (b *Balancer) selectLowestScoreLocked(active []Connection, count int, score
 	return rankTargets(active, start, count, scorer, cmp.Compare[uint64])
 }
 
+func (b *Balancer) scoreConnectionByKindLocked(conn Connection, kind balancerScoreKind) uint64 {
+	return scoreForStatsKind(b.statsForKey(conn.Key), kind)
+}
+
+func (b *Balancer) selectLowestScoreKindLocked(active []Connection, count int, kind balancerScoreKind) []Connection {
+	n := len(active)
+	if count <= 0 || n == 0 {
+		return nil
+	}
+	start := roundRobinStartIndex(b.rrCounter.Add(uint64(count))-uint64(count), n)
+	if count == 1 {
+		best := start
+		bestScore := b.scoreConnectionByKindLocked(active[start], kind)
+		for i := 1; i < n; i++ {
+			idx := (start + i) % n
+			if v := b.scoreConnectionByKindLocked(active[idx], kind); v < bestScore {
+				best, bestScore = idx, v
+			}
+		}
+		return []Connection{active[best]}
+	}
+	type rank struct {
+		index int
+		value uint64
+	}
+	var scratch [32]rank
+	ranks := scratch[:0]
+	if n > len(scratch) {
+		ranks = make([]rank, 0, n)
+	}
+	for i := range n {
+		idx := (start + i) % n
+		ranks = append(ranks, rank{idx, b.scoreConnectionByKindLocked(active[idx], kind)})
+	}
+	slices.SortStableFunc(ranks, func(a, b rank) int {
+		return cmp.Compare(a.value, b.value)
+	})
+	selected := make([]Connection, 0, count)
+	if count <= 8 {
+		for _, r := range ranks {
+			conn := active[r.index]
+			if endpointAlreadySeen(selected, conn.EndpointKey()) {
+				continue
+			}
+			selected = append(selected, conn)
+			if len(selected) == count {
+				break
+			}
+		}
+		return selected
+	}
+	seen := make(map[EndpointKey]struct{}, count)
+	for _, r := range ranks {
+		conn := active[r.index]
+		ep := conn.EndpointKey()
+		if _, ok := seen[ep]; ok {
+			continue
+		}
+		seen[ep] = struct{}{}
+		selected = append(selected, conn)
+		if len(selected) == count {
+			break
+		}
+	}
+	return selected
+}
+
 func (b *Balancer) bestScoredConnectionLocked(active []Connection, scorer func(conn Connection) uint64) (Connection, bool) {
 	if len(active) == 0 {
 		return Connection{}, false
@@ -2032,6 +2858,29 @@ func (b *Balancer) bestScoredConnectionExcludingLocked(active []Connection, scor
 			continue
 		}
 		score := scorer(conn)
+		if bestIndex == -1 || score < bestScore {
+			bestIndex = i
+			bestScore = score
+		}
+	}
+	if bestIndex < 0 {
+		return Connection{}, false
+	}
+	return ordered[bestIndex], true
+}
+
+func (b *Balancer) bestScoreKindConnectionExcludingLocked(active []Connection, kind balancerScoreKind, excludeKey string) (Connection, bool) {
+	if len(active) == 0 {
+		return Connection{}, false
+	}
+	ordered := b.rotatedActiveConnections(active, 1)
+	bestIndex := -1
+	var bestScore uint64
+	for i, conn := range ordered {
+		if conn.Key == excludeKey {
+			continue
+		}
+		score := b.scoreConnectionByKindLocked(conn, kind)
 		if bestIndex == -1 || score < bestScore {
 			bestIndex = i
 			bestScore = score
@@ -2118,6 +2967,19 @@ func (b *Balancer) hasLatencySignalLocked(active []Connection) bool {
 
 func (b *Balancer) hasHybridSignalLocked(active []Connection) bool {
 	return b.hasLossSignalLocked(active) || b.hasLatencySignalLocked(active)
+}
+
+func (b *Balancer) strategyScoreKindLocked(active []Connection) (balancerScoreKind, bool) {
+	switch b.strategy {
+	case BalancingLeastLoss:
+		return scoreKindLoss, b.hasLossSignalLocked(active)
+	case BalancingLowestLatency:
+		return scoreKindLatency, b.hasLatencySignalLocked(active)
+	case BalancingHybridScore:
+		return scoreKindHybrid, b.hasHybridSignalLocked(active)
+	default:
+		return scoreKindNone, false
+	}
 }
 
 func (b *Balancer) strategyScorerLocked(active []Connection) (func(conn Connection) uint64, bool) {

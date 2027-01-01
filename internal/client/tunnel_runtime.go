@@ -28,7 +28,7 @@ import (
 
 const (
 	// RuntimeUDPReadBufferSize defines the maximum size of the UDP read buffer.
-	RuntimeUDPReadBufferSize         = 65535
+	RuntimeUDPReadBufferSize         = EDnsSafeUDPSize
 	runtimeUDPMaxMismatchedResponses = 64
 	runtimeUDPDrainGrace             = time.Millisecond
 

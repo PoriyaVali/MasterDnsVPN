@@ -2,7 +2,9 @@ package udpserver
 
 import (
 	"context"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -102,11 +104,18 @@ func (b *tokenBucket) wait(ctx context.Context, n int) error {
 type onlineAddrs struct {
 	mu   sync.Mutex
 	seen map[string]*addrUse
+	snap atomic.Pointer[onlineAddrSnap]
+}
+
+type onlineAddrSnap struct {
+	byIP   map[string]*addrUse
+	byAddr map[netip.Addr]*addrUse
 }
 
 type addrUse struct {
-	last  time.Time
-	bytes int64
+	lastNs  atomic.Int64 // UnixNano
+	bytes   atomic.Int64
+	evicted atomic.Bool
 }
 
 const (
@@ -114,11 +123,39 @@ const (
 	onlineAddrCap = 64
 )
 
+func (o *onlineAddrs) publishSnapLocked() {
+	if len(o.seen) == 0 {
+		o.snap.Store(nil)
+		return
+	}
+	byIP := make(map[string]*addrUse, len(o.seen))
+	byAddr := make(map[netip.Addr]*addrUse, len(o.seen))
+	for ip, use := range o.seen {
+		byIP[ip] = use
+		if addr, err := netip.ParseAddr(ip); err == nil {
+			byAddr[addr.Unmap().WithZone("")] = use
+		}
+	}
+	o.snap.Store(&onlineAddrSnap{byIP: byIP, byAddr: byAddr})
+}
+
 // note records a sighting of ip carrying n bytes. n may be zero for a sighting
 // with no payload of its own (a handshake).
 func (o *onlineAddrs) note(ip string, now time.Time, n int64) {
+	_ = o.noteAndPin(ip, now, n)
+}
+
+func (o *onlineAddrs) noteAndPin(ip string, now time.Time, n int64) *addrUse {
 	if o == nil || ip == "" {
-		return
+		return nil
+	}
+	nowNs := now.UnixNano()
+	if s := o.snap.Load(); s != nil {
+		if use := s.byIP[ip]; use != nil && !use.evicted.Load() {
+			use.lastNs.Store(nowNs)
+			use.bytes.Add(n)
+			return use
+		}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -126,24 +163,51 @@ func (o *onlineAddrs) note(ip string, now time.Time, n int64) {
 		o.seen = make(map[string]*addrUse, 4)
 	}
 	if use, known := o.seen[ip]; known {
-		use.last = now
-		use.bytes += n
-		return
+		use.lastNs.Store(nowNs)
+		use.bytes.Add(n)
+		return use
 	}
 	if len(o.seen) >= onlineAddrCap {
 		// Evict the least-used address rather than the oldest: under per-query
 		// address rotation the oldest entry can easily be the one real device,
 		// simply because it has been there longest.
 		var victim string
+		var victimUse *addrUse
 		var least int64
 		for k, u := range o.seen {
-			if victim == "" || u.bytes < least {
-				victim, least = k, u.bytes
+			b := u.bytes.Load()
+			if victim == "" || b < least {
+				victim, victimUse, least = k, u, b
 			}
+		}
+		if victimUse != nil {
+			victimUse.evicted.Store(true)
 		}
 		delete(o.seen, victim)
 	}
-	o.seen[ip] = &addrUse{last: now, bytes: n}
+	use := &addrUse{}
+	use.lastNs.Store(nowNs)
+	use.bytes.Store(n)
+	o.seen[ip] = use
+	o.publishSnapLocked()
+	return use
+}
+
+func (o *onlineAddrs) noteClientAddr(from clientAddr, now time.Time, n int64) {
+	if o == nil {
+		return
+	}
+	if from.text == "" && from.addr.IsValid() {
+		norm := from.addr.Unmap().WithZone("")
+		if s := o.snap.Load(); s != nil {
+			if use := s.byAddr[norm]; use != nil && !use.evicted.Load() {
+				use.lastNs.Store(now.UnixNano())
+				use.bytes.Add(n)
+				return
+			}
+		}
+	}
+	o.note(from.String(), now, n)
 }
 
 // has reports whether ip is already a live address for this user.
@@ -151,10 +215,15 @@ func (o *onlineAddrs) has(ip string, now time.Time) bool {
 	if o == nil || ip == "" {
 		return false
 	}
+	nowNs := now.UnixNano()
+	if s := o.snap.Load(); s != nil {
+		use, ok := s.byIP[ip]
+		return ok && !use.evicted.Load() && nowNs-use.lastNs.Load() <= int64(onlineAddrTTL)
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	use, ok := o.seen[ip]
-	return ok && now.Sub(use.last) <= onlineAddrTTL
+	return ok && nowNs-use.lastNs.Load() <= int64(onlineAddrTTL)
 }
 
 // list returns the addresses seen within the TTL, pruning the rest.
@@ -162,18 +231,25 @@ func (o *onlineAddrs) list(now time.Time) []string {
 	if o == nil {
 		return nil
 	}
+	nowNs := now.UnixNano()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.seen) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(o.seen))
+	changed := false
 	for ip, use := range o.seen {
-		if now.Sub(use.last) > onlineAddrTTL {
+		if nowNs-use.lastNs.Load() > int64(onlineAddrTTL) {
+			use.evicted.Store(true)
 			delete(o.seen, ip)
+			changed = true
 			continue
 		}
 		out = append(out, ip)
+	}
+	if changed {
+		o.publishSnapLocked()
 	}
 	if len(out) == 0 {
 		return nil
@@ -188,21 +264,29 @@ func (o *onlineAddrs) traffic(now time.Time, reset bool) map[string]int64 {
 	if o == nil {
 		return nil
 	}
+	nowNs := now.UnixNano()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.seen) == 0 {
 		return nil
 	}
 	out := make(map[string]int64, len(o.seen))
+	changed := false
 	for ip, use := range o.seen {
-		if now.Sub(use.last) > onlineAddrTTL {
+		if nowNs-use.lastNs.Load() > int64(onlineAddrTTL) {
+			use.evicted.Store(true)
 			delete(o.seen, ip)
+			changed = true
 			continue
 		}
-		out[ip] = use.bytes
 		if reset {
-			use.bytes = 0
+			out[ip] = use.bytes.Swap(0)
+		} else {
+			out[ip] = use.bytes.Load()
 		}
+	}
+	if changed {
+		o.publishSnapLocked()
 	}
 	if len(out) == 0 {
 		return nil
